@@ -16,6 +16,8 @@ final class ApiHomeEntry {
     this.bvid,
     this.aid,
     this.previewCid,
+    this.isPgc = false,
+    this.partCount,
     this.access = const ApiVideoAccess(),
     this.url,
     this.authorName = '',
@@ -23,6 +25,7 @@ final class ApiHomeEntry {
     this.authorMid,
     this.duration,
     this.publishedAt,
+    this.timelineDay,
     this.publishText = '',
     this.playCountText = '',
     this.danmakuCountText = '',
@@ -47,6 +50,8 @@ final class ApiHomeEntry {
   /// Decimal archive ID, independent of the card's stable BVID identity.
   final String? aid;
   final String? previewCid;
+  final bool isPgc;
+  final int? partCount;
   final ApiVideoAccess access;
   final Uri? url;
   final String authorName;
@@ -54,6 +59,7 @@ final class ApiHomeEntry {
   final String? authorMid;
   final Duration? duration;
   final DateTime? publishedAt;
+  final String? timelineDay;
   final String publishText;
   final String playCountText;
   final String danmakuCountText;

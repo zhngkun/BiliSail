@@ -1,9 +1,14 @@
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/presentation/television_scope.dart';
+import '../../../shared/ui/television_text_reader.dart';
+import '../../../domain/bilibili_link.dart';
+import '../../../domain/bilibili_video_reference.dart';
+import '../../../shared/ui/workspace_link.dart';
 import 'private_message_image.dart';
 
-/// Unknown emote tokens retain their text; only validated HTTP links are active.
+/// Unknown emote tokens retain their text. Supported Bilibili links are active.
 class MessageRichText extends StatefulWidget {
   const MessageRichText({
     super.key,
@@ -25,7 +30,13 @@ class MessageRichText extends StatefulWidget {
 
 class _MessageRichTextState extends State<MessageRichText> {
   final _recognizers = <TapGestureRecognizer>[];
-  static final _tokens = RegExp(r'https?://[^\s<>]+|\[[^\]\r\n]{1,64}\]');
+  static final _tokens = RegExp(
+    r'''[a-z][a-z0-9+.-]*://[^\s<>"'，。！？；：、（）【】「」『』《》]+|'''
+    r'(?<![a-z0-9_@./:?=&%#-])(?://)?(?:'
+    '$bareBilibiliLinkHostPattern'
+    r''')/[^\s<>"'，。！？；：、（）【】「」『』《》]+|\[[^\]\r\n]{1,64}\]''',
+    caseSensitive: false,
+  );
 
   void _release() {
     for (final recognizer in _recognizers) {
@@ -44,6 +55,8 @@ class _MessageRichTextState extends State<MessageRichText> {
   Widget build(BuildContext context) {
     _release();
     final spans = <InlineSpan>[];
+    final television = TelevisionScope.active(context);
+    final actions = <TelevisionReadingAction>[];
     var end = 0;
     for (final match in _tokens.allMatches(widget.text)) {
       if (match.start > end) {
@@ -68,31 +81,35 @@ class _MessageRichTextState extends State<MessageRichText> {
           ),
         );
       } else {
-        final target = Uri.tryParse(token);
-        final host = target?.host.toLowerCase() ?? '';
+        final link = trimPublicLinkPunctuation(token);
+        final target = parsePublicLinkText(link);
+        final host = target?.host ?? '';
         final trusted =
-            host == 'bilibili.com' ||
-            host.endsWith('.bilibili.com') ||
-            host == 'b23.tv';
-        final linked =
-            trusted &&
-            widget.onOpenTarget != null &&
             target != null &&
-            target.host.isNotEmpty &&
-            target.userInfo.isEmpty &&
-            (target.scheme == 'http' || target.scheme == 'https');
-        if (linked) {
+            (target.scheme == 'bilibili' ||
+                isStandardWebUri(target) &&
+                    (host == 'bilibili.com' ||
+                        host.endsWith('.bilibili.com') ||
+                        host == 'b23.tv'));
+        if (trusted && widget.onOpenTarget != null) {
+          void open() => widget.onOpenTarget?.call(
+            target.scheme == 'http' ? target.replace(scheme: 'https') : target,
+          );
+          if (television) actions.add((label: link, open: open));
           final recognizer = TapGestureRecognizer()
-            ..onTap = () =>
-                widget.onOpenTarget?.call(target.replace(scheme: 'https'));
+            ..onTap = open
+            ..onTertiaryTapUp = WorkspaceLinkScope.middleClick(context, open);
           _recognizers.add(recognizer);
           spans.add(
             TextSpan(
-              text: token,
+              text: link,
               style: TextStyle(color: Theme.of(context).colorScheme.primary),
               recognizer: recognizer,
             ),
           );
+          if (link.length < token.length) {
+            spans.add(TextSpan(text: token.substring(link.length)));
+          }
         } else {
           spans.add(TextSpan(text: token));
         }
@@ -103,6 +120,18 @@ class _MessageRichTextState extends State<MessageRichText> {
       spans.add(TextSpan(text: widget.text.substring(end)));
     }
     final span = TextSpan(children: spans, style: widget.style);
+    if (television && widget.text.isNotEmpty) {
+      return TelevisionTextReader(
+        title: '消息全文',
+        text: widget.text,
+        actions: actions,
+        child: Text.rich(
+          span,
+          maxLines: widget.maxLines ?? 4,
+          overflow: TextOverflow.ellipsis,
+        ),
+      );
+    }
     if (widget.maxLines != null) {
       return Text.rich(
         span,

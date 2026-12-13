@@ -20,6 +20,8 @@ final class HomeEntry {
     this.bvid,
     this.aid,
     this.previewCid,
+    this.isPgc = false,
+    this.partCount,
     this.access = const VideoAccess(),
     this.url,
     this.authorName = '',
@@ -27,6 +29,7 @@ final class HomeEntry {
     this.authorMid,
     this.duration,
     this.publishedAt,
+    this.timelineDay,
     this.publishText = '',
     this.playCountText = '',
     this.danmakuCountText = '',
@@ -49,6 +52,8 @@ final class HomeEntry {
   final String? bvid;
   final String? aid;
   final String? previewCid;
+  final bool isPgc;
+  final int? partCount;
   final VideoAccess access;
   final Uri? url;
   final String authorName;
@@ -56,6 +61,7 @@ final class HomeEntry {
   final String? authorMid;
   final Duration? duration;
   final DateTime? publishedAt;
+  final String? timelineDay;
   final String publishText;
   final String playCountText;
   final String danmakuCountText;
@@ -166,6 +172,16 @@ abstract interface class HomeFavoriteRepository {
 abstract interface class HomeWatchLaterRepository {
   Future<void> removeWatchLater(
     HomeEntry entry, {
+    required String scope,
+    required RequestCancellation cancellation,
+  });
+}
+
+enum WatchLaterClear { all, watched }
+
+abstract interface class HomeWatchLaterCleanupRepository {
+  Future<void> clearWatchLater(
+    WatchLaterClear mode, {
     required String scope,
     required RequestCancellation cancellation,
   });

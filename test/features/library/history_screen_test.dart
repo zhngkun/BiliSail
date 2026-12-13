@@ -1,3 +1,6 @@
+import 'package:flutter/services.dart';
+
+import '../../support/television_test_host.dart';
 import '../../support/material_tooltip_finder.dart';
 
 import 'dart:async';
@@ -21,6 +24,69 @@ import 'package:flutter/gestures.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('TV history searches from the tab row only after confirmation', (
+    tester,
+  ) async {
+    const ime = MethodChannel('dev.bilisail.bilisail/text_input');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(ime, (_) async => true);
+    addTearDown(() => messenger.setMockMethodCallHandler(ime, null));
+    await tester.binding.setSurfaceSize(const Size(646, 440));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final repository = _HistoryRepository(_entries());
+    await _pump(tester, repository, television: true, showHeading: false);
+    final search = find.byKey(const ValueKey('history-search'));
+    final tabs = find.byType(ContentSectionTabs<HistoryCategory>);
+    expect(tester.getCenter(search).dy, closeTo(tester.getCenter(tabs).dy, 4));
+    expect(tester.getSize(search).width, lessThanOrEqualTo(100));
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '取消草稿');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(repository.keywords, ['']);
+    await pressRemote(tester);
+    await tester.enterText(find.byType(TextField), 'Flutter');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(repository.keywords, ['']);
+    await pressRemote(tester);
+    expect(repository.keywords, ['', 'Flutter']);
+    expect(find.text('Flutter'), findsOneWidget);
+    await tester.tap(findMaterialTooltip('清除搜索'));
+    await tester.pumpAndSettle();
+    expect(repository.keywords, ['', 'Flutter', '']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV deletes only the selected part after scoped confirmation', (
+    tester,
+  ) async {
+    final repository = _HistoryRepository(_entries());
+    await _pump(tester, repository, television: true);
+    await focusRemoteCard(tester, index: 1);
+    Future<void> chooseDelete() async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 510));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+      await pressRemote(tester);
+      expect(find.textContaining('第 2 集'), findsOneWidget);
+      expect(find.textContaining('不会删除下载文件'), findsOneWidget);
+    }
+
+    await chooseDelete();
+    await pressRemote(tester);
+    expect(repository.deleted, isEmpty);
+    await chooseDelete();
+    await pressRemote(tester, LogicalKeyboardKey.arrowRight);
+    await pressRemote(tester);
+    expect(repository.deleted, ['pgc_102']);
+    expect(repository.clears, 0);
+    expect(find.byType(VideoCard), findsOneWidget);
+  });
+
   for (final width in [320.0, 1280.0]) {
     testWidgets(
       'mixed histories open live rooms and official articles at $width',
@@ -574,20 +640,24 @@ Future<void> _pump(
   TargetPlatform platform = TargetPlatform.android,
   double scale = 1,
   bool showHeading = true,
+  bool television = false,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
       overrides: [libraryRepositoryProvider.overrideWithValue(repository)],
-      child: MaterialApp(
-        theme: ThemeData(platform: platform),
-        builder: (context, child) => AppNoticeHost(
-          child: MediaQuery(
-            data: MediaQuery.of(context)
-                .copyWith(textScaler: TextScaler.linear(scale)),
-            child: child ?? const SizedBox(),
+      child: withTelevisionScope(
+        enabled: television,
+        MaterialApp(
+          theme: ThemeData(platform: platform),
+          builder: (context, child) => AppNoticeHost(
+            child: MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(scale)),
+              child: child ?? const SizedBox(),
+            ),
           ),
+          home: Scaffold(body: HistoryScreen(showHeading: showHeading)),
         ),
-        home: Scaffold(body: HistoryScreen(showHeading: showHeading)),
       ),
     ),
   );

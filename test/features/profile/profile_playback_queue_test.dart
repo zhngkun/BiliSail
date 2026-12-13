@@ -15,6 +15,7 @@ import 'package:bilisail/features/profile/domain/profile_repository.dart';
 import 'package:bilisail/features/profile/presentation/profile_screen.dart';
 import 'package:bilisail/features/video/application/watch_later_queue_registry.dart';
 import 'package:bilisail/features/video/application/video_author_controller.dart';
+import 'package:bilisail/features/video/domain/video_queue_order.dart';
 import 'package:bilisail/features/video/domain/watch_later_queue.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
@@ -218,6 +219,37 @@ void main() {
   });
 
   test(
+    'shuffled paging follows the displayed edge and appends only new entries',
+    () async {
+      final queue = capture();
+      final controller = paging(queue);
+      final current = queue.items.last.video.id;
+      final sequence = VideoQueueSequence.shuffled(queue, current);
+      final order = sequence.items(queue);
+      await controller.prepareAdjacent(current, 1, sequence: sequence);
+      expect(repository.calls, isEmpty);
+      final last = order.last.video.id;
+      expect(queue.adjacent(last, 1), isNotNull);
+      repository.items = [_entry(1), _entry(2), _entry(3)];
+      repository.hasMore = false;
+      await controller.prepareAdjacent(last, 1, sequence: sequence);
+      expect(repository.calls.single.page, 2);
+      final updated = container.read(playbackQueueProvider(queue.id)).queue!;
+      final appended = sequence.items(updated);
+      expect(appended.take(2), order);
+      expect(
+        appended.skip(2).map((item) => item.video.id),
+        unorderedEquals([_entry(2).video!.id, _entry(3).video!.id]),
+      );
+      expect(sequence.adjacent(updated, last, 1), appended[2]);
+      expect(sequence.adjacent(updated, appended[2].video.id, -1), order.last);
+      expect(updated.items.map((item) => item.video.id), [
+        for (var i = 0; i < 4; i++) _entry(i).video!.id,
+      ]);
+    },
+  );
+
+  test(
     'initial 99 videos grow to a 999-video window with reversible paging',
     () async {
       final queue = capture(count: 99);
@@ -292,6 +324,85 @@ void main() {
       );
     },
   );
+
+  test(
+    'reversed looping follows the captured query to the true tail',
+    () async {
+      final queue = capture();
+      final controller = paging(queue);
+      final current = queue.items.first.video.id;
+      final pageTwo = repository.pending = Completer<ProfilePage>();
+      final restart = controller.prepareFirst(current, reversed: true);
+      expect(repository.calls.single.page, 2);
+      expect(
+        container.read(playbackQueueProvider(queue.id)).queue,
+        same(queue),
+      );
+
+      repository.pending = null;
+      repository.hasMore = false;
+      repository.items = [];
+      pageTwo.complete(
+        ProfilePage(items: [_entry(2), _entry(3)], hasMore: true),
+      );
+      await restart;
+
+      final state = container.read(playbackQueueProvider(queue.id));
+      expect(state.queue?.items.last.video.id, _entry(3).video?.id);
+      expect(state.queue?.hasMore, isFalse);
+      expect(state.queue?.pageOf(current), 1);
+      expect(state.message, isNull);
+      expect(repository.calls.map((call) => (call.page, call.order)), [
+        (2, 'click'),
+        (3, 'click'),
+      ]);
+    },
+  );
+
+  test('cancelling a reversed loop discards its late result', () async {
+    final queue = capture();
+    final controller = paging(queue);
+    final current = queue.items.first.video.id;
+    final pending = repository.pending = Completer<ProfilePage>();
+    final restart = controller.prepareFirst(current, reversed: true);
+    expect(
+      container.read(playbackQueueProvider(queue.id)).restartPending,
+      true,
+    );
+    controller.cancelRestart();
+    expect(repository.read?.isCancelled, true);
+    pending.complete(ProfilePage(items: [_entry(2)], hasMore: true));
+    await restart;
+    expect(container.read(playbackQueueProvider(queue.id)).queue, same(queue));
+    expect(repository.calls.single.page, 2);
+  });
+
+  test('retrying a reversed loop resumes from its failed page', () async {
+    final queue = capture();
+    final controller = paging(queue);
+    final current = queue.items.first.video.id;
+    final pageTwo = repository.pending = Completer<ProfilePage>();
+    final restart = controller.prepareFirst(current, reversed: true);
+    repository.pending = null;
+    repository.failure = const AppFailure(AppFailureKind.network, '加载失败');
+    pageTwo.complete(ProfilePage(items: [_entry(2)], hasMore: true));
+    await restart;
+    expect(
+      container.read(playbackQueueProvider(queue.id)).messageFor(-1),
+      '加载失败',
+    );
+
+    repository.failure = null;
+    repository.items = [_entry(3)];
+    repository.hasMore = false;
+    await controller.prepareFirst(current, reversed: true);
+    expect(repository.calls.map((call) => call.page), [2, 3, 3]);
+    final updated = container.read(playbackQueueProvider(queue.id)).queue!;
+    expect(updated.items.map((item) => item.video.id), [
+      for (var i = 0; i < 4; i++) _entry(i).video?.id,
+    ]);
+    expect(updated.hasMore, isFalse);
+  });
 
   test('repeated duplicate pages stop automatic paging with an explicit retry message', () async {
     final queue = capture();

@@ -16,6 +16,7 @@ import '../../../domain/audio_quality.dart';
 import '../../../domain/live_stream_preference.dart';
 import '../../../domain/media_cdn.dart';
 import '../../../domain/playback_mode.dart';
+import '../../../domain/playback_progress_reporting.dart';
 import 'shortcut_settings.dart';
 import '../../../domain/recommendation_settings.dart';
 import '../../../domain/responsive_layout_settings.dart';
@@ -28,8 +29,18 @@ export '../../../domain/audio_quality.dart';
 export '../../../domain/live_stream_preference.dart';
 export '../../../domain/media_cdn.dart' show MediaCdnPreference;
 export '../../../domain/playback_mode.dart';
+export '../../../domain/playback_progress_reporting.dart';
 
 enum AppThemePreference { system, light, dark }
+
+enum AndroidInterfaceMode { automatic, standard, television }
+
+typedef AndroidDanmakuDefaults = ({
+  bool detectedTelevision,
+  double televisionScale,
+});
+
+enum TvResourceMode { automatic, standard, economy }
 
 enum WorkspaceNavigationMode { singlePage, multipleTabs, dualTabs }
 
@@ -40,6 +51,8 @@ enum SidebarStyle { automatic, expanded, compact }
 enum DynamicPageTab { dynamic, videoDynamic }
 
 enum PlayerControlsMode { click, dynamic }
+
+enum SwipeVolumeTarget { system, player }
 
 enum AppFontPreference { douyinSans, harmonyOsSans, system, installed }
 
@@ -64,6 +77,17 @@ enum InterfaceScalePreference {
 }
 
 enum DanmakuFontPreference { system, harmonyOsSans, installed, douyinSans }
+
+enum SubtitleFontPreference {
+  interface(null),
+  system(AppFontPreference.system),
+  harmonyOsSans(AppFontPreference.harmonyOsSans),
+  douyinSans(AppFontPreference.douyinSans),
+  installed(AppFontPreference.installed);
+
+  const SubtitleFontPreference(this.preference);
+  final AppFontPreference? preference;
+}
 
 extension AppFontFamily on AppFontPreference {
   String? resolveFamily(String installedFamily) => switch (this) {
@@ -93,6 +117,15 @@ enum PlaybackBackendPreference { mediaKit }
 
 enum AndroidVideoOutputPreference { renderedTexture, directTexture }
 
+enum WindowsHdrSwitch {
+  off,
+  fullscreenOnly,
+  always;
+
+  bool allows({required bool fullScreen}) =>
+      this == always || (this == fullscreenOnly && fullScreen);
+}
+
 typedef PlaybackCacheSettings = ({
   int videoForwardMiB,
   int videoBackwardMiB,
@@ -102,6 +135,12 @@ typedef PlaybackCacheSettings = ({
 final class AppSettings {
   static const defaultFont = AppFontPreference.douyinSans;
   static const defaultSidebarStyle = SidebarStyle.compact;
+  static const defaultNavigationMode = WorkspaceNavigationMode.singlePage;
+  static const defaultTvSafeInsetPercent = 4;
+  static const maxTvSafeInsetPercent = 10;
+  static const defaultPlaybackTabLimit = 16;
+  static const maxPlaybackTabLimit = 64;
+  static const defaultFeaturedOverlayBackgroundOpacity = 54.0;
 
   static const defaultPlaybackCache = (
     videoForwardMiB: defaultForwardCacheMiB,
@@ -115,7 +154,10 @@ final class AppSettings {
     this.theme = AppThemePreference.system,
     this.orientation = AppOrientationPreference.automatic,
     this.appIcon = AppIconPreference.bilisail,
-    this.navigationMode = WorkspaceNavigationMode.dualTabs,
+    this.navigationMode = defaultNavigationMode,
+    this.androidInterfaceMode = AndroidInterfaceMode.automatic,
+    this.tvResourceMode = TvResourceMode.automatic,
+    this.tvSafeInsetPercent = defaultTvSafeInsetPercent,
     this.predictiveBackEnabled = true,
     this.closeTabOnMiddleClick = false,
     this.closeTabOnRightClick = false,
@@ -127,6 +169,7 @@ final class AppSettings {
     this.responsiveLayout = const ResponsiveLayoutSettings.defaults(),
     this.defaultDynamicTab = DynamicPageTab.dynamic,
     this.allowConcurrentPlayback = false,
+    this.playbackTabLimit = defaultPlaybackTabLimit,
     this.font = defaultFont,
     this.interfaceScale = InterfaceScalePreference.automatic,
     this.systemFontFamily = '',
@@ -141,9 +184,11 @@ final class AppSettings {
     this.danmakuEnabled = true,
     this.danmakuShowVip = true,
     this.danmakuOpacity = 0.8,
-    this.danmakuFontScale = 1.0,
+    this._danmakuFontScale = 1.0,
+    this.androidDanmakuDefaults,
     this.danmakuSendStyle = (mode: 1, color: 0xffffff, colorful: false),
     this.autoPlay = true,
+    this.featuredAutoPlay = true,
     this.backgroundPlayback = true,
     this.defaultShowComments = false,
     this.autoCollapsePlaybackSidebar = false,
@@ -152,11 +197,15 @@ final class AppSettings {
     this.continuousRelatedPlayback = false,
     PlaybackMode? playbackMode,
     this.resumePlayback = true,
+    this.playbackProgressReporting = PlaybackProgressReporting.automatic,
     this.autoSkipPgcIntroOutro = false,
     this.showCollapsedProgress = true,
     this.highEnergyProgressEnabled = false,
     this.playerControlsMode = PlayerControlsMode.click,
+    this.featuredOverlayBackgroundOpacity =
+        defaultFeaturedOverlayBackgroundOpacity,
     this.fullscreenSwipeControls = true,
+    this.swipeVolumeTarget = SwipeVolumeTarget.system,
     this.playerFullscreenGestureReverse = false,
     this.playerFullscreenGesture = true,
     this.playerShrinkVideo = true,
@@ -167,6 +216,7 @@ final class AppSettings {
     this.preferredVideoCodec = VideoCodecPreference.h264,
     this.mediaCdn = MediaCdnPreference.automatic,
     this.videoDecoding = VideoDecodingPreference.automatic,
+    this.windowsHdrSwitch = WindowsHdrSwitch.off,
     this.playbackBackend = PlaybackBackendPreference.mediaKit,
     this.androidVideoOutput = AndroidVideoOutputPreference.renderedTexture,
     this.androidAudioOutput = defaultAndroidAudioOutput,
@@ -196,10 +246,13 @@ final class AppSettings {
     this.danmakuOffset = Duration.zero,
     List<String> danmakuBlockedWords = const [],
     this.subtitlesEnabled = false,
+    this.subtitleFont = SubtitleFontPreference.interface,
+    this.subtitleSystemFontFamily = '',
     this.subtitleFontScale = 1.0,
     this.subtitleBackgroundOpacity = 0.45,
     this.subtitleBottomPadding = 24.0,
     this.sponsorBlockMode = SponsorBlockMode.manual,
+    this.sponsorBlockServerUrl = '',
     this.sponsorBlockBottomPadding = 120.0,
     List<String> sponsorBlockCategories = supportedSponsorCategories,
   }) : playbackMode =
@@ -218,7 +271,10 @@ final class AppSettings {
     this.orientation = AppOrientationPreference.automatic,
     this.recommendations = const RecommendationSettings.defaults(),
     this.shortcuts = const ShortcutSettings.defaults(),
-    this.navigationMode = WorkspaceNavigationMode.dualTabs,
+    this.navigationMode = defaultNavigationMode,
+    this.androidInterfaceMode = AndroidInterfaceMode.automatic,
+    this.tvResourceMode = TvResourceMode.automatic,
+    this.tvSafeInsetPercent = defaultTvSafeInsetPercent,
     this.predictiveBackEnabled = true,
     this.closeTabOnMiddleClick = false,
     this.closeTabOnRightClick = false,
@@ -230,12 +286,17 @@ final class AppSettings {
     this.responsiveLayout = const ResponsiveLayoutSettings.defaults(),
     this.defaultDynamicTab = DynamicPageTab.dynamic,
     this.allowConcurrentPlayback = false,
+    this.playbackTabLimit = defaultPlaybackTabLimit,
     this.videoCardHoverPlayback = true,
     this.highEnergyProgressEnabled = false,
     this.danmakuArea = 0.75,
-    this.danmakuFontScale = 1.0,
+    this._danmakuFontScale = 1.0,
+    this.androidDanmakuDefaults,
     this.playerControlsMode = PlayerControlsMode.click,
+    this.featuredOverlayBackgroundOpacity =
+        defaultFeaturedOverlayBackgroundOpacity,
     this.fullscreenSwipeControls = true,
+    this.swipeVolumeTarget = SwipeVolumeTarget.system,
     this.playerFullscreenGestureReverse = false,
     this.playerFullscreenGesture = true,
     this.playerShrinkVideo = true,
@@ -257,6 +318,7 @@ final class AppSettings {
        danmakuOpacity = 0.8,
        danmakuSendStyle = (mode: 1, color: 0xffffff, colorful: false),
        autoPlay = true,
+       featuredAutoPlay = true,
        backgroundPlayback = true,
        defaultShowComments = false,
        autoCollapsePlaybackSidebar = false,
@@ -264,6 +326,7 @@ final class AppSettings {
        continuousRelatedPlayback = false,
        playbackMode = PlaybackMode.pause,
        resumePlayback = true,
+       playbackProgressReporting = PlaybackProgressReporting.automatic,
        showCollapsedProgress = true,
        preferredQuality = 80,
        preferredLiveQuality = networkLiveQuality,
@@ -272,6 +335,7 @@ final class AppSettings {
        preferredVideoCodec = VideoCodecPreference.h264,
        mediaCdn = MediaCdnPreference.automatic,
        videoDecoding = VideoDecodingPreference.automatic,
+       windowsHdrSwitch = WindowsHdrSwitch.off,
        playbackBackend = PlaybackBackendPreference.mediaKit,
        androidVideoOutput = AndroidVideoOutputPreference.renderedTexture,
        androidAudioOutput = defaultAndroidAudioOutput,
@@ -299,10 +363,13 @@ final class AppSettings {
        danmakuMinimumWeight = 0,
        danmakuOffset = Duration.zero,
        subtitlesEnabled = false,
+       subtitleFont = SubtitleFontPreference.interface,
+       subtitleSystemFontFamily = '',
        subtitleFontScale = 1.0,
        subtitleBackgroundOpacity = 0.45,
        subtitleBottomPadding = 24.0,
        sponsorBlockMode = SponsorBlockMode.manual,
+       sponsorBlockServerUrl = '',
        autoSkipPgcIntroOutro = false,
        sponsorBlockBottomPadding = 120.0,
        _danmakuBlockedWords = const [],
@@ -314,6 +381,9 @@ final class AppSettings {
   final AppOrientationPreference orientation;
   final AppIconPreference appIcon;
   final WorkspaceNavigationMode navigationMode;
+  final AndroidInterfaceMode androidInterfaceMode;
+  final TvResourceMode tvResourceMode;
+  final int tvSafeInsetPercent;
   final bool predictiveBackEnabled;
   final bool closeTabOnMiddleClick;
   final bool closeTabOnRightClick;
@@ -325,6 +395,9 @@ final class AppSettings {
   final ResponsiveLayoutSettings responsiveLayout;
   final DynamicPageTab defaultDynamicTab;
   final bool allowConcurrentPlayback;
+
+  /// Zero allows unlimited playback tabs in multi-tab mode.
+  final int playbackTabLimit;
   bool get concurrentPlaybackEnabled =>
       navigationMode == WorkspaceNavigationMode.multipleTabs &&
       allowConcurrentPlayback;
@@ -345,9 +418,23 @@ final class AppSettings {
   final bool danmakuEnabled;
   final bool danmakuShowVip;
   final double danmakuOpacity;
-  final double danmakuFontScale;
+  final double _danmakuFontScale;
+  // Keep following interface changes until the user explicitly chooses a size.
+  final AndroidDanmakuDefaults? androidDanmakuDefaults;
+  double get danmakuFontScale {
+    final defaults = androidDanmakuDefaults;
+    if (defaults == null) return _danmakuFontScale;
+    final television = switch (androidInterfaceMode) {
+      AndroidInterfaceMode.automatic => defaults.detectedTelevision,
+      AndroidInterfaceMode.standard => false,
+      AndroidInterfaceMode.television => true,
+    };
+    return television ? defaults.televisionScale : _danmakuFontScale;
+  }
+
   final ({int mode, int color, bool colorful}) danmakuSendStyle;
   final bool autoPlay;
+  final bool featuredAutoPlay;
   final bool backgroundPlayback;
   final bool defaultShowComments;
   final bool autoCollapsePlaybackSidebar;
@@ -356,10 +443,13 @@ final class AppSettings {
   final bool continuousRelatedPlayback;
   final PlaybackMode playbackMode;
   final bool resumePlayback;
+  final PlaybackProgressReporting playbackProgressReporting;
   final bool showCollapsedProgress;
   final bool highEnergyProgressEnabled;
   final PlayerControlsMode playerControlsMode;
+  final double featuredOverlayBackgroundOpacity;
   final bool fullscreenSwipeControls;
+  final SwipeVolumeTarget swipeVolumeTarget;
   final bool playerFullscreenGestureReverse;
   final bool playerFullscreenGesture;
   final bool playerShrinkVideo;
@@ -370,6 +460,7 @@ final class AppSettings {
   final VideoCodecPreference preferredVideoCodec;
   final MediaCdnPreference mediaCdn;
   final VideoDecodingPreference videoDecoding;
+  final WindowsHdrSwitch windowsHdrSwitch;
   final PlaybackBackendPreference playbackBackend;
 
   final AndroidVideoOutputPreference androidVideoOutput;
@@ -421,10 +512,17 @@ final class AppSettings {
   final List<String> _danmakuBlockedWords;
   List<String> get danmakuBlockedWords => _danmakuBlockedWords;
   final bool subtitlesEnabled;
+  final SubtitleFontPreference subtitleFont;
+  final String subtitleSystemFontFamily;
+  String? get subtitleFontFamily =>
+      subtitleFont.preference?.resolveFamily(subtitleSystemFontFamily);
   final double subtitleFontScale;
   final double subtitleBackgroundOpacity;
   final double subtitleBottomPadding;
   final SponsorBlockMode sponsorBlockMode;
+
+  /// An empty URL uses the default community server.
+  final String sponsorBlockServerUrl;
   final bool autoSkipPgcIntroOutro;
   final double sponsorBlockBottomPadding;
   final List<String> _sponsorBlockCategories;
@@ -437,6 +535,9 @@ final class AppSettings {
     AppOrientationPreference? orientation,
     AppIconPreference? appIcon,
     WorkspaceNavigationMode? navigationMode,
+    AndroidInterfaceMode? androidInterfaceMode,
+    TvResourceMode? tvResourceMode,
+    int? tvSafeInsetPercent,
     bool? predictiveBackEnabled,
     bool? closeTabOnMiddleClick,
     bool? closeTabOnRightClick,
@@ -448,6 +549,7 @@ final class AppSettings {
     ResponsiveLayoutSettings? responsiveLayout,
     DynamicPageTab? defaultDynamicTab,
     bool? allowConcurrentPlayback,
+    int? playbackTabLimit,
     AppFontPreference? font,
     InterfaceScalePreference? interfaceScale,
     String? systemFontFamily,
@@ -465,6 +567,7 @@ final class AppSettings {
     double? danmakuFontScale,
     ({int mode, int color, bool colorful})? danmakuSendStyle,
     bool? autoPlay,
+    bool? featuredAutoPlay,
     bool? backgroundPlayback,
     bool? defaultShowComments,
     bool? autoCollapsePlaybackSidebar,
@@ -473,10 +576,13 @@ final class AppSettings {
     bool? continuousRelatedPlayback,
     PlaybackMode? playbackMode,
     bool? resumePlayback,
+    PlaybackProgressReporting? playbackProgressReporting,
     bool? showCollapsedProgress,
     bool? highEnergyProgressEnabled,
     PlayerControlsMode? playerControlsMode,
+    double? featuredOverlayBackgroundOpacity,
     bool? fullscreenSwipeControls,
+    SwipeVolumeTarget? swipeVolumeTarget,
     bool? playerFullscreenGestureReverse,
     bool? playerFullscreenGesture,
     bool? playerShrinkVideo,
@@ -487,6 +593,7 @@ final class AppSettings {
     VideoCodecPreference? preferredVideoCodec,
     MediaCdnPreference? mediaCdn,
     VideoDecodingPreference? videoDecoding,
+    WindowsHdrSwitch? windowsHdrSwitch,
     PlaybackBackendPreference? playbackBackend,
     AndroidVideoOutputPreference? androidVideoOutput,
     AndroidAudioOutput? androidAudioOutput,
@@ -516,10 +623,13 @@ final class AppSettings {
     Duration? danmakuOffset,
     List<String>? danmakuBlockedWords,
     bool? subtitlesEnabled,
+    SubtitleFontPreference? subtitleFont,
+    String? subtitleSystemFontFamily,
     double? subtitleFontScale,
     double? subtitleBackgroundOpacity,
     double? subtitleBottomPadding,
     SponsorBlockMode? sponsorBlockMode,
+    String? sponsorBlockServerUrl,
     bool? autoSkipPgcIntroOutro,
     double? sponsorBlockBottomPadding,
     List<String>? sponsorBlockCategories,
@@ -530,6 +640,9 @@ final class AppSettings {
     orientation: orientation ?? this.orientation,
     appIcon: appIcon ?? this.appIcon,
     navigationMode: navigationMode ?? this.navigationMode,
+    androidInterfaceMode: androidInterfaceMode ?? this.androidInterfaceMode,
+    tvResourceMode: tvResourceMode ?? this.tvResourceMode,
+    tvSafeInsetPercent: tvSafeInsetPercent ?? this.tvSafeInsetPercent,
     predictiveBackEnabled: predictiveBackEnabled ?? this.predictiveBackEnabled,
     closeTabOnMiddleClick: closeTabOnMiddleClick ?? this.closeTabOnMiddleClick,
     closeTabOnRightClick: closeTabOnRightClick ?? this.closeTabOnRightClick,
@@ -543,6 +656,7 @@ final class AppSettings {
     defaultDynamicTab: defaultDynamicTab ?? this.defaultDynamicTab,
     allowConcurrentPlayback:
         allowConcurrentPlayback ?? this.allowConcurrentPlayback,
+    playbackTabLimit: playbackTabLimit ?? this.playbackTabLimit,
     font: font ?? this.font,
     interfaceScale: interfaceScale ?? this.interfaceScale,
     systemFontFamily: systemFontFamily ?? this.systemFontFamily,
@@ -560,9 +674,13 @@ final class AppSettings {
     danmakuEnabled: danmakuEnabled ?? this.danmakuEnabled,
     danmakuShowVip: danmakuShowVip ?? this.danmakuShowVip,
     danmakuOpacity: danmakuOpacity ?? this.danmakuOpacity,
-    danmakuFontScale: danmakuFontScale ?? this.danmakuFontScale,
+    danmakuFontScale: danmakuFontScale ?? _danmakuFontScale,
+    androidDanmakuDefaults: danmakuFontScale == null
+        ? androidDanmakuDefaults
+        : null,
     danmakuSendStyle: danmakuSendStyle ?? this.danmakuSendStyle,
     autoPlay: autoPlay ?? this.autoPlay,
+    featuredAutoPlay: featuredAutoPlay ?? this.featuredAutoPlay,
     backgroundPlayback: backgroundPlayback ?? this.backgroundPlayback,
     defaultShowComments: defaultShowComments ?? this.defaultShowComments,
     autoCollapsePlaybackSidebar:
@@ -587,10 +705,15 @@ final class AppSettings {
     continuousRelatedPlayback:
         continuousRelatedPlayback ?? this.continuousRelatedPlayback,
     resumePlayback: resumePlayback ?? this.resumePlayback,
+    playbackProgressReporting:
+        playbackProgressReporting ?? this.playbackProgressReporting,
     showCollapsedProgress: showCollapsedProgress ?? this.showCollapsedProgress,
     highEnergyProgressEnabled:
         highEnergyProgressEnabled ?? this.highEnergyProgressEnabled,
     playerControlsMode: playerControlsMode ?? this.playerControlsMode,
+    featuredOverlayBackgroundOpacity:
+        featuredOverlayBackgroundOpacity ??
+        this.featuredOverlayBackgroundOpacity,
     playerFullscreenGestureReverse:
         playerFullscreenGestureReverse ?? this.playerFullscreenGestureReverse,
     playerFullscreenGesture:
@@ -598,6 +721,7 @@ final class AppSettings {
     playerShrinkVideo: playerShrinkVideo ?? this.playerShrinkVideo,
     fullscreenSwipeControls:
         fullscreenSwipeControls ?? this.fullscreenSwipeControls,
+    swipeVolumeTarget: swipeVolumeTarget ?? this.swipeVolumeTarget,
     preferredQuality: preferredQuality ?? this.preferredQuality,
     preferredLiveQuality: preferredLiveQuality ?? this.preferredLiveQuality,
     liveStreamPreference: liveStreamPreference ?? this.liveStreamPreference,
@@ -605,6 +729,7 @@ final class AppSettings {
     preferredVideoCodec: preferredVideoCodec ?? this.preferredVideoCodec,
     mediaCdn: mediaCdn ?? this.mediaCdn,
     videoDecoding: videoDecoding ?? this.videoDecoding,
+    windowsHdrSwitch: windowsHdrSwitch ?? this.windowsHdrSwitch,
     playbackBackend: playbackBackend ?? this.playbackBackend,
     androidVideoOutput: androidVideoOutput ?? this.androidVideoOutput,
     androidAudioOutput: androidAudioOutput ?? this.androidAudioOutput,
@@ -639,11 +764,15 @@ final class AppSettings {
       danmakuBlockedWords ?? this.danmakuBlockedWords,
     ),
     subtitlesEnabled: subtitlesEnabled ?? this.subtitlesEnabled,
+    subtitleFont: subtitleFont ?? this.subtitleFont,
+    subtitleSystemFontFamily:
+        subtitleSystemFontFamily ?? this.subtitleSystemFontFamily,
     subtitleFontScale: subtitleFontScale ?? this.subtitleFontScale,
     subtitleBackgroundOpacity:
         subtitleBackgroundOpacity ?? this.subtitleBackgroundOpacity,
     subtitleBottomPadding: subtitleBottomPadding ?? this.subtitleBottomPadding,
     sponsorBlockMode: sponsorBlockMode ?? this.sponsorBlockMode,
+    sponsorBlockServerUrl: sponsorBlockServerUrl ?? this.sponsorBlockServerUrl,
     autoSkipPgcIntroOutro: autoSkipPgcIntroOutro ?? this.autoSkipPgcIntroOutro,
     sponsorBlockBottomPadding:
         sponsorBlockBottomPadding ?? this.sponsorBlockBottomPadding,
@@ -690,7 +819,16 @@ final class AppSettings {
         value.isFinite ? value.clamp(min, max) : fallback;
     int cacheMiB(int value, int min, int fallback) =>
         value >= min && value <= maximumPlaybackCacheMiB ? value : fallback;
+    final subtitleFamily = family(subtitleSystemFontFamily);
     return copyWith(
+      tvSafeInsetPercent:
+          tvSafeInsetPercent >= 0 && tvSafeInsetPercent <= maxTvSafeInsetPercent
+          ? tvSafeInsetPercent
+          : defaultTvSafeInsetPercent,
+      playbackTabLimit:
+          playbackTabLimit >= 0 && playbackTabLimit <= maxPlaybackTabLimit
+          ? playbackTabLimit
+          : defaultPlaybackTabLimit,
       playbackCache: (
         videoForwardMiB: cacheMiB(
           playbackCache.videoForwardMiB,
@@ -737,8 +875,16 @@ final class AppSettings {
         playbackRates,
       ),
       defaultVolume: bounded(defaultVolume, 0, 100, 100),
+      featuredOverlayBackgroundOpacity: bounded(
+        featuredOverlayBackgroundOpacity,
+        0,
+        100,
+        defaultFeaturedOverlayBackgroundOpacity,
+      ),
       danmakuOpacity: bounded(danmakuOpacity, .2, 1, .8),
-      danmakuFontScale: bounded(danmakuFontScale, .2, 1.5, 1),
+      danmakuFontScale: androidDanmakuDefaults == null
+          ? bounded(danmakuFontScale, .2, 1.5, 1)
+          : null,
       danmakuSendStyle: (
         colorful: danmakuSendStyle.colorful,
         mode: const [1, 4, 5].contains(danmakuSendStyle.mode)
@@ -765,9 +911,17 @@ final class AppSettings {
           .toSet()
           .take(200)
           .toList(),
+      subtitleFont:
+          subtitleFont == SubtitleFontPreference.installed &&
+              subtitleFamily.isEmpty
+          ? SubtitleFontPreference.interface
+          : subtitleFont,
+      subtitleSystemFontFamily: subtitleFamily,
       subtitleFontScale: bounded(subtitleFontScale, .5, 2, 1),
       subtitleBackgroundOpacity: bounded(subtitleBackgroundOpacity, 0, 1, .45),
       subtitleBottomPadding: bounded(subtitleBottomPadding, 0, 240, 24),
+      sponsorBlockServerUrl:
+          normalizeSponsorBlockServerUrl(sponsorBlockServerUrl) ?? '',
       sponsorBlockBottomPadding: bounded(
         sponsorBlockBottomPadding,
         0,
@@ -779,5 +933,24 @@ final class AppSettings {
           .toSet()
           .toList(),
     );
+  }
+
+  static String? normalizeSponsorBlockServerUrl(String input) {
+    final value = input.trim();
+    if (value.isEmpty) return '';
+    if (RegExp(r'[\s\\]').hasMatch(value)) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty ||
+        uri.authority.contains('@') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && (uri.port < 1 || uri.port > 65535))) {
+      return null;
+    }
+    return uri
+        .replace(path: uri.path.replaceFirst(RegExp(r'/+$'), ''))
+        .toString();
   }
 }

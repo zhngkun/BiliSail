@@ -6,25 +6,30 @@ import '../../../domain/video.dart';
 import '../../../domain/recommendation_source.dart';
 import '../../../shared/ui/app_dialog.dart';
 import '../../../shared/ui/app_notice.dart';
+import '../../../shared/ui/app_refresh_indicator.dart';
 import '../../video/domain/video_actions_repository.dart';
 import '../../../core/presentation/workspace_activity.dart';
+import '../../../core/presentation/television_scope.dart';
 import '../../../shared/ui/paged_scroll_viewport.dart';
 import '../../../shared/ui/responsive_card_grid.dart';
 import '../../../shared/ui/state_view.dart';
 import '../../../shared/ui/retained_tab_view.dart';
 import '../../../shared/ui/content_section_tabs.dart';
 import '../../../shared/ui/dynamic_compose_dialog.dart';
+import '../../../shared/ui/video_card_feedback.dart';
 import '../application/dynamic_authors_controller.dart';
 import '../application/home_controller.dart';
 import '../application/feed_controller.dart';
 import '../domain/app_recommendation_request.dart';
 import '../application/app_recommendation_identity.dart';
 import '../domain/home_channel.dart';
+import '../domain/dynamic_author.dart';
 import 'home_content.dart';
 import 'home_channel_swipe.dart';
 import 'popular_feed.dart';
 import 'feed_video_grid.dart';
 import 'dynamic_author_filter.dart';
+import 'watch_later_toolbar.dart';
 
 typedef _FeedContent = ({
   HomeChannel channel,
@@ -38,14 +43,18 @@ typedef _FeedContent = ({
   Object? pageError,
 });
 
-typedef _ChannelPageConfiguration = ({
-  bool active,
-  String? initialSection,
+typedef _ChannelInputs = ({
   bool signedIn,
   bool hasLogin,
   bool showLiveSectionTabs,
   bool swipeEnabled,
   bool hasSectionCallback,
+});
+
+typedef _ChannelPageConfiguration = ({
+  _ChannelInputs inputs,
+  bool active,
+  String? initialSection,
 });
 
 final class FeedScreen extends ConsumerStatefulWidget {
@@ -76,6 +85,14 @@ final class FeedScreen extends ConsumerStatefulWidget {
 
 final class _FeedScreenState extends ConsumerState<FeedScreen> {
   final _pages = <HomeChannel, (_ChannelPageConfiguration, Widget)>{};
+
+  _ChannelInputs get _inputs => (
+    signedIn: widget.isSignedIn,
+    hasLogin: widget.onLogin != null,
+    showLiveSectionTabs: widget.showLiveSectionTabs,
+    swipeEnabled: widget.onChannelChanged == null,
+    hasSectionCallback: widget.onSectionChanged != null,
+  );
 
   void _login() => widget.onLogin?.call();
 
@@ -117,13 +134,9 @@ final class _FeedScreenState extends ConsumerState<FeedScreen> {
         ? widget.initialSection
         : null;
     final configuration = (
+      inputs: _inputs,
       active: active,
       initialSection: initialSection,
-      signedIn: widget.isSignedIn,
-      hasLogin: widget.onLogin != null,
-      showLiveSectionTabs: widget.showLiveSectionTabs,
-      swipeEnabled: widget.onChannelChanged == null,
-      hasSectionCallback: widget.onSectionChanged != null,
     );
     // Primary destinations keep their selected inner tab. Reuse its widget
     // when only the enclosing WorkspaceActivity changes; inherited account,
@@ -171,6 +184,14 @@ final class _FeedScreenState extends ConsumerState<FeedScreen> {
             animateSelection: widget.animateChannelSelection,
             channelGroups: widget.channelGroups,
             pageBuilder: _page,
+            pageConfiguration: (
+              _inputs,
+              initialSection:
+                  widget.initialSection != null ||
+                      widget.channel == HomeChannel.ranking
+                  ? (widget.channel, widget.initialSection)
+                  : null,
+            ),
           );
     return DynamicFeedLayout(
       visible:
@@ -367,19 +388,30 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
         .refresh(appReason: AppRecommendationLoadReason.pullDown);
   }
 
-  Future<void> _rejectRecommendation(VideoSummary video) async {
+  Future<void> _rejectRecommendation(
+    VideoSummary video,
+    RecommendationFeedbackTarget target,
+  ) async {
     if (!widget.isSignedIn) {
       showAppNotice(context, '请先登录后再反馈推荐');
       return;
     }
     final controller = ref.read(feedControllerProvider.notifier);
+    final query = ref.read(recommendationQueryKeyProvider);
+    bool current() =>
+        mounted &&
+        widget.active &&
+        widget.isSignedIn &&
+        widget.channel == HomeChannel.recommended &&
+        WorkspaceActivity.isActive(context) &&
+        query == ref.read(recommendationQueryKeyProvider);
     try {
       RecommendationFeedbackReason? reason;
       final feedback = video.recommendationFeedback;
-      final query = ref.read(recommendationQueryKeyProvider);
-      if (feedback?.source == RecommendationSource.app) {
-        final reasons =
-            feedback?.reasons ?? const <RecommendationFeedbackReason>[];
+      if (feedback != null &&
+          feedback.source == RecommendationSource.app &&
+          target == RecommendationFeedbackTarget.content) {
+        final reasons = feedback.reasons;
         if (reasons.isEmpty) {
           if (mounted) showAppNotice(context, '此推荐暂未提供可用的反馈原因');
           return;
@@ -397,24 +429,23 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
             ],
           ),
         );
-        if (!mounted ||
-            reason == null ||
-            query != ref.read(recommendationQueryKeyProvider)) {
-          return;
-        }
+        if (reason == null || !current()) return;
       }
-      await controller.rejectRecommendation(video, reason: reason);
+      final submitted = await controller.rejectRecommendation(
+        video,
+        target: target,
+        reason: reason,
+      );
+      if (submitted && mounted && current()) {
+        final message = VideoCardFeedback.messageFor(reason?.target ?? target);
+        showAppNotice(context, '已反馈，$message');
+      }
     } on UnknownWriteOutcome {
-      if (mounted &&
-          widget.channel == HomeChannel.recommended &&
-          WorkspaceActivity.isActive(context)) {
-        showAppNotice(context, '反馈结果暂时无法确认，请刷新列表核对');
+      if (mounted && current()) {
+        showAppNotice(context, '反馈结果暂时无法确认，可手动重试');
       }
     } on AppFailure catch (failure) {
-      if (mounted &&
-          widget.channel == HomeChannel.recommended &&
-          WorkspaceActivity.isActive(context) &&
-          failure.kind != AppFailureKind.cancelled) {
+      if (mounted && current() && failure.kind != AppFailureKind.cancelled) {
         showAppNotice(context, failure.message);
       }
     }
@@ -428,7 +459,7 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
       if (mounted &&
           widget.channel == HomeChannel.recommended &&
           WorkspaceActivity.isActive(context)) {
-        showAppNotice(context, '撤销结果暂时无法确认，请稍后刷新核对');
+        showAppNotice(context, '撤销结果暂时无法确认，可手动重试');
       }
     } on AppFailure catch (failure) {
       if (mounted &&
@@ -500,11 +531,18 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
     final entries = <(String, String)>[
       if (channel == HomeChannel.ranking) ('0', '全站'),
       if (categories != null)
-        for (final category in categories.asData?.value ?? const [])
+        for (final category in categories.value ?? const [])
           (category.id, category.name)
       else
         for (final label in channel.sections) (label, label),
     ];
+    final tvDirectory =
+        (channel == HomeChannel.dynamic ||
+                channel == HomeChannel.videoDynamic) &&
+            widget.isSignedIn &&
+            TelevisionScope.active(context)
+        ? ref.watch(homeRepositoryProvider)
+        : null;
     final sectionTabs = ContentSectionTabs<String>(
       entries: entries,
       value: categories != null ? feed.categoryId : section,
@@ -525,7 +563,18 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
       children: [
         Column(
           children: [
-            if (entries.isNotEmpty &&
+            if (tvDirectory != null && tvDirectory is HomeDynamicRepository)
+              TelevisionDynamicToolbar(
+                scope: tvDirectory.accountScope,
+                sections: channel == HomeChannel.dynamic
+                    ? DynamicComposeToolbar(
+                        onLogin: widget.onLogin,
+                        onPublished: _refreshDynamic,
+                        child: sectionTabs,
+                      )
+                    : null,
+              )
+            else if (entries.isNotEmpty &&
                 channel != HomeChannel.videoDynamic &&
                 (channel != HomeChannel.live || widget.showLiveSectionTabs))
               if (channel == HomeChannel.dynamic && widget.isSignedIn)
@@ -538,6 +587,13 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
                       child: sectionTabs,
                     ),
                   ),
+                )
+              else if (channel == HomeChannel.watchLater)
+                WatchLaterToolbar(
+                  section: section ?? channel.sections.first,
+                  signedIn: widget.isSignedIn,
+                  active: widget.active,
+                  tabs: sectionTabs,
                 )
               else
                 sectionTabs,
@@ -567,7 +623,7 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
                   },
                   onRefresh: _refreshFeed,
                   refreshTooltip: '刷新视频',
-                  builder: (scrollController) => RefreshIndicator(
+                  builder: (scrollController) => AppRefreshIndicator(
                     onRefresh: _refreshFeed,
                     child: CustomScrollView(
                       key: PageStorageKey('feed-${channel.name}'),
@@ -578,18 +634,19 @@ final class _HomeChannelPageState extends ConsumerState<_HomeChannelPage> {
                           SliverToBoxAdapter(
                             child: StateView.error(
                               message: '分区列表加载失败',
-                              onAction: () {
-                                if (channel == HomeChannel.ranking) {
-                                  ref.invalidate(rankingCategoriesProvider);
-                                } else {
-                                  ref.invalidate(feedCategoriesProvider);
-                                }
-                              },
+                              onAction: channel == HomeChannel.ranking
+                                  ? () => ref.invalidate(
+                                      rankingCategoriesProvider,
+                                    )
+                                  : _refreshFeed,
                             ),
                           ),
-                        SliverCardGridPadding(
-                          sliver: _videoItemsSliver(feed, channel),
-                        ),
+                        if (channel != HomeChannel.categories ||
+                            categories?.hasError != true ||
+                            categories?.hasValue == true)
+                          SliverCardGridPadding(
+                            sliver: _videoItemsSliver(feed, channel),
+                          ),
                       ],
                     ),
                   ),

@@ -1,3 +1,6 @@
+import 'package:bilisail/core/presentation/television_playback_scope.dart';
+import 'package:flutter/services.dart';
+
 import '../../support/playback_layout_session_fake.dart';
 
 import 'package:bilisail/features/playback/application/playback_session.dart';
@@ -151,6 +154,87 @@ void main() {
     ]);
   }
 
+  testWidgets(
+    'TV history freezes a keyed window and OK resumes live messages',
+    (tester) async {
+      final shown = ValueNotifier(false);
+      addTearDown(shown.dispose);
+      await tester.binding.setSurfaceSize(const Size(960, 540));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: Scaffold(
+              body: ValueListenableBuilder(
+                valueListenable: shown,
+                builder: (context, value, child) => TelevisionPlaybackScope(
+                  openPanel: () {},
+                  toggleDetails: () => shown.value = !value,
+                  showingDetails: value,
+                  child: child!,
+                ),
+                child: LiveScreen(
+                  roomId: '12',
+                  playerBuilder: (_, _, _) => const _PlayerProbe(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final player = tester.state(find.byType(_PlayerProbe));
+      final actions = tester.widget<TelevisionPlaybackActions>(
+        find.byType(TelevisionPlaybackActions),
+      );
+      expect(actions.blocked, isFalse);
+      actions.openChat!();
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TelevisionPlaybackActions>(
+              find.byType(TelevisionPlaybackActions),
+            )
+            .blocked,
+        isTrue,
+      );
+      receiveMessages(0, 50);
+      await tester.pumpAndSettle();
+      final position = chatPosition(tester);
+      expect(position.extentAfter, 0);
+      final history = FocusManager.instance.primaryFocus;
+      expect(history?.debugLabel, 'TV chat history');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      final offset = position.pixels;
+      expect(position.extentAfter, greaterThan(0));
+      final rows = tester
+          .widgetList<LiveChatBubble>(find.byType(LiveChatBubble))
+          .map((b) => b.key)
+          .toList();
+      receiveMessages(50, LiveController.maxChatMessages);
+      await tester.pumpAndSettle();
+      expect(position.pixels, offset);
+      expect(
+        tester
+            .widgetList<LiveChatBubble>(find.byType(LiveChatBubble))
+            .map((b) => b.key),
+        rows,
+      );
+      expect(FocusManager.instance.primaryFocus, same(history));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(position.extentAfter, 0);
+      expect(tester.state(find.byType(_PlayerProbe)), same(player));
+      expect(realtime.opens, 1);
+      shown.value = false;
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('live-chat-list')), findsNothing);
+      expect(tester.state(find.byType(_PlayerProbe)), same(player));
+    },
+  );
+
   testWidgets('sidebar toggle follows the live split layout breakpoint', (
     tester,
   ) async {
@@ -198,6 +282,84 @@ void main() {
     expect(tester.state(find.byType(_PlayerProbe)), same(player));
     expect(tester.takeException(), isNull);
   });
+
+  for (final disableAnimations in [false, true]) {
+    testWidgets(
+      'stacked live info transition (reduced motion: $disableAnimations)',
+      (tester) async {
+        await showPage(
+          tester,
+          width: 390,
+          disableAnimations: disableAnimations,
+        );
+        await tester.pumpAndSettle();
+        final player = find.byType(_PlayerProbe);
+        final playerState = tester.state(player);
+        final chat = find.byKey(const ValueKey('live-chat-list'));
+        final position = chatPosition(tester);
+        final viewport = position.viewportDimension;
+        final shownHeight = tester.getSize(player).height;
+        final panel = find.byType(LiveRoomHeader);
+        final opacity = find
+            .ancestor(of: panel, matching: find.byType(Opacity))
+            .first;
+
+        togglePlaybackInfo(tester, findPlaybackInfo('收起直播信息'));
+        await tester.pump();
+        if (disableAnimations) {
+          expect(tester.getSize(player).height, 800);
+          expect(chat, findsNothing);
+        } else {
+          await tester.pump(const Duration(milliseconds: 110));
+          final closingHeight = tester.getSize(player).height;
+          expect(closingHeight, inExclusiveRange(shownHeight, 800));
+          expect(tester.getTopLeft(panel).dy, closingHeight);
+          expect(
+            tester.widget<Opacity>(opacity).opacity,
+            inExclusiveRange(0, 1),
+          );
+          expect(chat.hitTestable(), findsNothing);
+          expect(position.viewportDimension, viewport);
+
+          togglePlaybackInfo(tester, findPlaybackInfo('展开直播信息'));
+          await tester.pump();
+          expect(tester.getSize(player).height, closeTo(closingHeight, .01));
+          await tester.pump(const Duration(milliseconds: 55));
+          expect(
+            tester.getSize(player).height,
+            inExclusiveRange(shownHeight, closingHeight),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.getSize(player).height, shownHeight);
+
+          togglePlaybackInfo(tester, findPlaybackInfo('收起直播信息'));
+          await tester.pumpAndSettle();
+          expect(tester.getSize(player).height, 800);
+          expect(chat, findsNothing);
+        }
+
+        togglePlaybackInfo(tester, findPlaybackInfo('展开直播信息'));
+        await tester.pump();
+        if (disableAnimations) {
+          expect(tester.getSize(player).height, shownHeight);
+        } else {
+          await tester.pump(const Duration(milliseconds: 110));
+          expect(
+            tester.getSize(player).height,
+            inExclusiveRange(shownHeight, 800),
+          );
+          expect(position.viewportDimension, viewport);
+        }
+        await tester.pumpAndSettle();
+        expect(tester.getSize(player).height, shownHeight);
+        expect(tester.widget<Opacity>(opacity).opacity, 1);
+        expect(chatPosition(tester), same(position));
+        expect(tester.state(player), same(playerState));
+        expect(realtime.opens, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets(
     'decoded live picture places room details below while preserving chat, SC and composer',
@@ -389,6 +551,7 @@ void main() {
         expect(find.text(room.title, skipOffstage: false), findsNothing);
         await tester.tap(findMaterialTooltip('展开房间详情'));
         await tester.pump();
+        await tester.pump(const Duration(milliseconds: 110));
         expect(find.text(room.title), findsOneWidget);
         expect(find.text('刷新消息'), findsOneWidget);
         expect(tester.getSize(chat).height, lessThan(height));
@@ -420,6 +583,71 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final disableAnimations in [false, true]) {
+    testWidgets(
+      'stacked room details transition (reduced motion: $disableAnimations)',
+      (tester) async {
+        await showPage(
+          tester,
+          width: 390,
+          disableAnimations: disableAnimations,
+        );
+        await tester.pumpAndSettle();
+        final header = find.byType(LiveRoomHeader);
+        final title = find.text(room.title);
+        final fade = find
+            .ancestor(of: title, matching: find.byType(FadeTransition))
+            .first;
+        final refresh = find.widgetWithText(TextButton, '刷新消息');
+        final collapsedHeight = tester.getSize(header).height;
+
+        await tester.tap(findMaterialTooltip('展开房间详情'));
+        await tester.pump();
+        if (!disableAnimations) {
+          await tester.pump(const Duration(milliseconds: 110));
+        }
+        final openingHeight = tester.getSize(header).height;
+        final openingOpacity = tester
+            .widget<FadeTransition>(fade)
+            .opacity
+            .value;
+        await tester.pumpAndSettle();
+        final expandedHeight = tester.getSize(header).height;
+        expect(expandedHeight, greaterThan(collapsedHeight));
+        expect(
+          openingHeight,
+          disableAnimations
+              ? expandedHeight
+              : inExclusiveRange(collapsedHeight, expandedHeight),
+        );
+        expect(openingOpacity, disableAnimations ? 1 : inExclusiveRange(0, 1));
+        expect(refresh.hitTestable(), findsOneWidget);
+
+        await tester.tap(findMaterialTooltip('收起房间详情'));
+        await tester.pump();
+        expect(refresh.hitTestable(), findsNothing);
+        if (!disableAnimations) {
+          await tester.pump(const Duration(milliseconds: 110));
+          expect(
+            tester.getSize(header).height,
+            inExclusiveRange(collapsedHeight, expandedHeight),
+          );
+          expect(
+            tester.widget<FadeTransition>(fade).opacity.value,
+            inExclusiveRange(0, 1),
+          );
+        } else {
+          expect(title, findsNothing);
+        }
+        await tester.pumpAndSettle();
+        expect(tester.getSize(header).height, collapsedHeight);
+        expect(title, findsNothing);
+        expect(find.byKey(const ValueKey('live-watched-count')), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets(
     'expanded room details stay fully visible as a portrait window widens',
@@ -905,9 +1133,11 @@ void main() {
     await tester.pumpAndSettle();
     final before = position.pixels;
     expect(position.extentAfter, greaterThan(48));
+    final frozenList = tester.widget(chatList);
     receiveMessages(0, 8);
     await tester.pumpAndSettle();
     expect(position.pixels, before);
+    expect(tester.widget(chatList), same(frozenList));
 
     await tester.drag(chatList, const Offset(0, -5000));
     await tester.pumpAndSettle();
@@ -1851,6 +2081,44 @@ void main() {
     expect(chatPosition(tester).pixels, before);
     expect(tester.state(find.byType(_PlayerProbe)), same(player));
   });
+
+  testWidgets(
+    'coalesced packets keep row keys and the connection notice indexed after eviction',
+    (tester) async {
+      repository.chatMessages = List.generate(
+        LiveController.maxChatMessages,
+        (index) => LiveChatMessage(userName: '观众', text: '历史消息 $index'),
+      );
+      await showPage(tester);
+      await tester.pumpAndSettle();
+      realtime.events.add(const [
+        LiveConnectionChanged(LiveConnectionPhase.connected),
+      ]);
+      await tester.pumpAndSettle();
+      final lastHistory = find.byKey(
+        ValueKey((
+          'live-message',
+          repository.chatMessages.last.deduplicationKey,
+        )),
+      );
+      final entry = tester.element(lastHistory);
+      final notice = find.byKey(const ValueKey('live-chat-status'));
+      for (var i = 0; i < 3; i++) {
+        receiveMessages(i, 1);
+      }
+      await tester.pumpAndSettle();
+      expect(tester.element(lastHistory), same(entry));
+      expect(
+        tester.getTopLeft(lastHistory).dy,
+        lessThan(tester.getTopLeft(notice).dy),
+      );
+      expect(
+        tester.getTopLeft(notice).dy,
+        lessThan(tester.getTopLeft(find.textContaining('新消息 0 ')).dy),
+      );
+      expect(chatPosition(tester).extentAfter, 0);
+    },
+  );
 
   testWidgets(
     'connection notice expires with bounded messages and reconnects',

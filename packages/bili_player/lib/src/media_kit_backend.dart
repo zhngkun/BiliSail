@@ -32,6 +32,7 @@ import 'video_output.dart';
 final class MediaKitBackend
     implements
         PlaybackBackend,
+        NativeCacheReader,
         ReusablePlaybackBackend,
         PlaybackCacheControl,
         AndroidAudioOutputControl {
@@ -72,7 +73,7 @@ final class MediaKitBackend
   NativeLoadObserver? _nativeLoad;
   Future<NativeLoadObserver>? _attachingLoad;
   NativeAudioGain? _audioGain;
-  WindowsDolbyOutput? _dolbyOutput;
+  DesktopDolbyOutput? _dolbyOutput;
   AppleJocOutput? _appleJocOutput;
   Future<mk.Player>? _creating;
   Future<void>? _disposal;
@@ -85,15 +86,18 @@ final class MediaKitBackend
   String? _appleCodecHint;
   OpenOptions? _lastOptions;
   bool? _liveCache;
+  Map<String, String>? _foregroundCacheWindow;
   int _generation = 0;
   int _seekRevision = 0;
   NativeReadinessStage? _readinessStage;
-  Timer? _colorDeadline;
   Timer? _startupCacheCheck;
   Future<void> Function()? _sourceOptionsHook;
   bool _networkOpenError = false;
   NativeErrorSummary? _fatalLiveRead;
   NativeBufferingDiagnostics? _bufferDiagnostics;
+  NativePlaybackSampler? _cacheSampler;
+  @override
+  Future<NativePlaybackState?> sampleCache() async => _cacheSampler?.sample();
   DiagnosticSourceKind? diagnosticSourceKind;
   NativeReadinessStage? get readinessStage => _readinessStage;
   double get appliedAudioGainDb => _audioGain?.gainDb ?? 0;
@@ -325,6 +329,12 @@ final class MediaKitBackend
     final vo = identifier(await read('current-vo'));
     final targetTransfer = identifier(await read('video-target-params/gamma'));
     final outputMatrix = identifier(await read('video-out-params/colormatrix'));
+    final dolbyFrame = usesAppleMetalOutput || Platform.isLinux
+        ? await read('bilisail-dovi-frame')
+        : null;
+    final dolbyGuard = usesAppleMetalOutput
+        ? await read('bilisail-vt-dovi')
+        : null;
     final buffer = double.tryParse(await read('audio-buffer') ?? '');
     final autosync = int.tryParse(await read('autosync') ?? '');
     final version = await read('mpv-version');
@@ -340,6 +350,10 @@ final class MediaKitBackend
       'nativeHdrSurface': _videoOutput.hasHdrOutput,
       'targetTransfer': targetTransfer,
       'videoOutputMatrix': outputMatrix,
+      if (usesAppleMetalOutput) 'videoToolboxDolbyGuard': dolbyGuard == 'yes',
+      if (dolbyFrame != null &&
+          RegExp(r'^-?[0-9]+\.[0-9]{6}/[0-9a-f]{64}$').hasMatch(dolbyFrame))
+        'dolbyFrame': dolbyFrame,
       'requestedAudioBufferSeconds': buffer?.isFinite == true ? buffer : null,
       'autosync': autosync,
       'androidSurfaceSize':
@@ -399,6 +413,7 @@ final class MediaKitBackend
     Duration timeout,
     String safeMessage, {
     bool Function()? superseded,
+    PlayerFailureKind timeoutKind = PlayerFailureKind.nativePlayback,
   }) async {
     try {
       await waitForNativeState(
@@ -418,47 +433,16 @@ final class MediaKitBackend
         failure: () => _loadFailure(generation),
       );
     } on TimeoutException {
-      throw PlayerFailure(
-        PlayerFailureKind.nativePlayback,
-        safeMessage,
-        generation,
-      );
+      throw PlayerFailure(timeoutKind, safeMessage, generation);
     }
   }
 
-  PlayerFailure? _loadFailure(int generation) {
-    if (_nativeLoad?.state.audioOutputFailed == true) {
-      return PlayerFailure(
-        PlayerFailureKind.audioOutput,
-        'Audio output initialization failed.',
-        generation,
-      );
-    }
-    if (_nativeLoad?.state.preparationFailed ?? false) {
-      if (_nativeLoad?.state.preparationError
-          case final PlayerFailure failure) {
-        return failure;
-      }
-      return PlayerFailure(
-        PlayerFailureKind.unsupportedVideoColor,
-        '当前播放后端无法正确显示此杜比视界视频',
-        generation,
-      );
-    }
-    final code = _nativeLoad?.state.errorCode;
-    return code == null
-        ? null
-        : PlayerFailure(
-            // A filter/VO can fail before video readiness confirms its output.
-            _requiresVideoColorMapping
-                ? PlayerFailureKind.unsupportedVideoColor
-                : _networkOpenError && _snapshot.phase == PlaybackPhase.opening
-                ? PlayerFailureKind.networkOpen
-                : PlayerFailureKind.nativePlayback,
-            'Native source loading terminated with an error.',
-            generation,
-          );
-  }
+  PlayerFailure? _loadFailure(int generation) => _nativeLoad?.state.loadFailure(
+    generation,
+    networkOpenError:
+        _networkOpenError && _snapshot.phase == PlaybackPhase.opening,
+    mappingVideoColor: _requiresVideoColorMapping,
+  );
 
   @override
   Future<PreparedTracks> prepare(
@@ -491,7 +475,7 @@ final class MediaKitBackend
     _lastOptions = options;
     final watch = Stopwatch()..start();
     final openBudget = operation.remaining;
-    _videoOutput.resetSource();
+    _videoOutput.resetSource(preview: source is DashVideoSource);
     _videoOutput.advanceGeneration(generation);
     final mediaTrack = await _mediaLeases.open(video);
     final audioTrack = audio == null ? null : await _mediaLeases.open(audio);
@@ -547,6 +531,7 @@ final class MediaKitBackend
     _subscribe(
       player,
       generation,
+      pairedAudio: audio != null,
       networkSource:
           source is! DashVideoSource &&
           [video, ?audio].every(
@@ -606,8 +591,31 @@ final class MediaKitBackend
             },
           )
         : null;
+    final window = plan.live
+        ? options.requestedBufferAhead
+        : options.maxBufferAhead;
+    final windowRate = options.requestedBufferAhead == null
+        ? options.rate
+        : 1.0;
+    const standbyWindow = Duration(seconds: 5);
+    final limitStandby =
+        options.preload &&
+        !plan.audioOnly &&
+        !options.play &&
+        _liveCache == false &&
+        window != null &&
+        window > standbyWindow;
+    _foregroundCacheWindow = limitStandby
+        ? nativeCacheWindowOptions(window, windowRate)
+        : null;
     final fileOptions = {
       if (appleJoc != null) 'audio-spdif': appleJoc.option,
+      // The native guard reads the selected track's profile before its first
+      // frame enters the VO. This also covers paused and preloaded sources.
+      if (Platform.isLinux &&
+          !audioOnly &&
+          player.getProperty('user-data/bilisail-renderer') == '"gpu-next"')
+        'bilisail-linux-dovi': 'yes',
       'force-media-title': 'BiliSail',
       'user-agent': ?liveHeaders?.userAgent,
       'referrer': ?liveHeaders?.referer,
@@ -616,10 +624,9 @@ final class MediaKitBackend
       else
         ...nativeCacheOptions(
           live: plan.live,
-          window: plan.live
-              ? options.requestedBufferAhead
-              : options.maxBufferAhead,
-          rate: options.requestedBufferAhead == null ? options.rate : 1,
+          window: limitStandby ? standbyWindow : window,
+          rate: windowRate,
+          preview: source is DashVideoSource,
           limits: options.cacheLimits,
         ),
     };
@@ -748,11 +755,26 @@ final class MediaKitBackend
         'DASH audio track did not become ready.',
       );
     }
-    if (Platform.isWindows &&
+    if ((Platform.isWindows || Platform.isLinux) &&
         !plan.silent &&
         !plan.live &&
         isDolbyDigitalPlus(player.getProperty('current-tracks/audio/codec'))) {
-      final output = _dolbyOutput = WindowsDolbyOutput(
+      final output = _dolbyOutput = DesktopDolbyOutput(
+        probe: Platform.isLinux
+            ? () async {
+                if (await player.getPropertyAsync('current-ao') != 'pulse') {
+                  return false;
+                }
+                final value = await player.getPropertyAsync(
+                  'bilisail-hdmi-eac3',
+                );
+                return switch (value) {
+                  'yes' => true,
+                  'no' => false,
+                  _ => null,
+                };
+              }
+            : null,
         write: (name, value) => _setAudioTransport(player, name, value),
         isCurrent: () =>
             !_disposed && _generation == generation && !operation.isCancelled,
@@ -780,9 +802,6 @@ final class MediaKitBackend
               onAndroidDolbyVision: _videoOutput.enableAndroidGpuNext,
               codecHint: video.codec,
             );
-        await operation.wait(
-          _videoOutput.prepareAndroidSurface(player.getProperty),
-        );
       } on Object {
         throw PlayerFailure(
           PlayerFailureKind.unsupportedVideoColor,
@@ -790,13 +809,9 @@ final class MediaKitBackend
           generation,
         );
       }
-      if (_requiresVideoColorMapping) {
-        _colorDeadline = Timer(const Duration(seconds: 6), () {
-          if (generation == _generation && !_disposed) {
-            _nativeLoad?.state.failPreparation();
-          }
-        });
-      }
+      await operation.wait(
+        _videoOutput.prepareAndroidSurface(player.getProperty),
+      );
     }
 
     if (options.startPosition > Duration.zero) {
@@ -805,7 +820,7 @@ final class MediaKitBackend
         // final frame is rendered. Preserve that native ordering on resume.
         await confirmVideo(operation);
         if (!options.play && !options.preload && !_requiresVideoColorMapping) {
-          await operation.wait(_videoOutput.videoFramePresented);
+          await _videoOutput.waitForPresentation(operation);
         }
       }
       final duration = player.state.duration;
@@ -873,9 +888,8 @@ final class MediaKitBackend
       await operation.wait(_videoOutput.presentHdrIfSupported());
       if (!_videoOutput.hasNativeSurface) {
         try {
-          _requiresVideoColorMapping = configureNativeVideoColor(
-            read: player.getProperty,
-            write: player.setProperty,
+          _requiresVideoColorMapping = _videoOutput.configureAppleTextureColor(
+            player,
             codecHint: _appleCodecHint,
           );
         } on Object {
@@ -898,6 +912,10 @@ final class MediaKitBackend
     }
 
     if (_requiresVideoColorMapping) {
+      // Decode and track restart use the shared deadline. Only time spent
+      // waiting for a decoded frame's color conversion counts against this cap.
+      const colorBudget = Duration(seconds: 6);
+      final remaining = _remaining(watch, openBudget);
       await _waitReady(
         player,
         generation,
@@ -906,8 +924,9 @@ final class MediaKitBackend
           load.state.videoOutputMatrix,
         ),
         const [],
-        _remaining(watch, openBudget),
+        remaining < colorBudget ? remaining : colorBudget,
         'Video color conversion did not become ready.',
+        timeoutKind: PlayerFailureKind.unsupportedVideoColor,
       );
     }
     final profile = player.getProperty(
@@ -930,7 +949,6 @@ final class MediaKitBackend
       );
     }
 
-    _colorDeadline?.cancel();
     _videoOutput.identifyHdrSource(hinted: _hdrHint);
     _videoOutput.confirmSourceFrame(
       appleTextureMapped: _requiresVideoColorMapping,
@@ -944,8 +962,18 @@ final class MediaKitBackend
       _waitForDecodedAudio(_player!, _generation, operation);
   @override
   Future<void> confirmPresentation(PlaybackOperation operation) async {
-    await operation.wait(_videoOutput.videoFramePresented);
-    await operation.wait(_videoOutput.presentHdrIfSupported());
+    await _videoOutput.waitForPresentation(operation);
+    operation.check();
+    await operation.wait(_videoOutput.presentHdrIfSupported(foreground: true));
+    operation.check();
+    // The first visible preview or foreground handoff can now use the full
+    // readahead window on the same demuxer, including its buffered packets.
+    if (_foregroundCacheWindow case final options?) {
+      for (final entry in options.entries) {
+        _player!.setProperty('file-local-options/${entry.key}', entry.value);
+      }
+      _foregroundCacheWindow = null;
+    }
   }
 
   Future<void> _waitForDecodedAudio(
@@ -1038,6 +1066,7 @@ final class MediaKitBackend
   void _subscribe(
     mk.Player player,
     int generation, {
+    required bool pairedAudio,
     required bool networkSource,
   }) {
     bool active() =>
@@ -1051,7 +1080,9 @@ final class MediaKitBackend
       }
     }
 
-    final sampler = NativePlaybackSampler(player.getPropertyAsync);
+    final sampler = _cacheSampler = NativePlaybackSampler(
+      player.getPropertyAsync,
+    );
     if (onDiagnostic != null) {
       _bufferDiagnostics = NativeBufferingDiagnostics(
         sampler: sampler,
@@ -1151,9 +1182,24 @@ final class MediaKitBackend
             severity: severity,
             nativeError: summary,
           );
+          if (networkSource && pairedAudio && summary.isAudioReadWarning) {
+            event(const BackendEvent(BackendEventKind.audioReadWarning));
+          }
           // FFmpeg reports TLS and I/O read failures on the log stream even
           // when mpv keeps the file open and emits no SDK error.
           if (networkSource &&
+              _liveCache == false &&
+              summary.isMediaAccessRejected) {
+            if (_snapshot.phase == PlaybackPhase.opening) {
+              _networkOpenError = true;
+            }
+            event(
+              const BackendEvent(
+                BackendEventKind.networkError,
+                failureKind: PlayerFailureKind.networkRejected,
+              ),
+            );
+          } else if (networkSource &&
               _liveCache == false &&
               ((severity != NativeLogSeverity.warning &&
                       summary.isTransportReadError) ||
@@ -1357,7 +1403,6 @@ final class MediaKitBackend
     _preparation?.cancel();
     _generationChanges.add(_generation);
     _audioGain?.cancel();
-    _colorDeadline?.cancel();
     for (final subscription in _subscriptions) {
       await subscription.cancel();
     }
@@ -1379,7 +1424,6 @@ final class MediaKitBackend
     _bufferDiagnostics = null;
     interrupt();
     _disposed = true;
-    _colorDeadline?.cancel();
     await _videoOutput.retireHdr();
     _videoOutput.clearPlayer();
     final creating = _creating;

@@ -11,6 +11,8 @@ import 'package:bilisail/features/settings/domain/shortcut_settings.dart';
 import 'package:bilisail/features/settings/presentation/settings_screen.dart';
 import 'package:bilisail/shared/ui/app_notice.dart';
 import 'package:bilisail/shared/ui/android_audio_output_settings.dart';
+import 'package:bilisail/shared/ui/page_toolbar.dart';
+import 'package:bilisail/shared/ui/paging_tab_strip.dart';
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,7 +20,57 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets(
-    'Android player settings persist the chosen driver and OpenSL mode',
+    'playback settings save the chosen progress reporting interface',
+    (tester) async {
+      final repository = _SettingsRepository();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [settingsRepositoryProvider.overrideWithValue(repository)],
+          child: const MaterialApp(
+            home: Scaffold(
+              body: SettingsScreen(category: SettingsCategory.playback),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final client = find.widgetWithText(ChoiceChip, '客户端');
+      final web = find.widgetWithText(ChoiceChip, '网页端');
+      await tester.scrollUntilVisible(
+        client,
+        100,
+        scrollable: find
+            .descendant(
+              of: find.byType(ListView).first,
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      expect(
+        repository.settings.playbackProgressReporting,
+        PlaybackProgressReporting.automatic,
+      );
+      await tester.ensureVisible(web);
+      await tester.pumpAndSettle();
+      await tester.tap(web);
+      await tester.pumpAndSettle();
+      expect(
+        repository.settings.playbackProgressReporting,
+        PlaybackProgressReporting.web,
+      );
+      expect(tester.widget<ChoiceChip>(web).selected, isTrue);
+      await tester.tap(client);
+      await tester.pumpAndSettle();
+      expect(
+        repository.settings.playbackProgressReporting,
+        PlaybackProgressReporting.app,
+      );
+      expect(tester.widget<ChoiceChip>(client).selected, isTrue);
+    },
+  );
+
+  testWidgets(
+    'Android player settings share one performance mode across outputs',
     (tester) async {
       final repository = _SettingsRepository();
       await tester.pumpWidget(
@@ -37,7 +89,7 @@ void main() {
       await tester.tap(find.text('配置'));
       await tester.pumpAndSettle();
       final driver = find.byType(DropdownButton<AndroidAudioDriver>);
-      final mode = find.byType(DropdownButton<OpenSlPerformanceMode>);
+      final mode = find.byType(DropdownButton<AndroidAudioPerformanceMode>);
       final scroll = find
           .descendant(
             of: find.byType(ListView).first,
@@ -50,8 +102,8 @@ void main() {
         AndroidAudioDriver.auto,
       );
       expect(
-        tester.widget<DropdownButton<OpenSlPerformanceMode>>(mode).value,
-        OpenSlPerformanceMode.latency,
+        tester.widget<DropdownButton<AndroidAudioPerformanceMode>>(mode).value,
+        AndroidAudioPerformanceMode.none,
       );
       Future<void> pick(Finder widget, String label) async {
         await tester.ensureVisible(widget);
@@ -62,24 +114,29 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      await pick(mode, 'NONE');
+      await pick(mode, '低延迟');
       await pick(driver, 'AudioTrack');
       expect(
-        tester.widget<DropdownButton<OpenSlPerformanceMode>>(mode).onChanged,
-        isNull,
+        tester.widget<DropdownButton<AndroidAudioPerformanceMode>>(mode).value,
+        AndroidAudioPerformanceMode.lowLatency,
       );
-      expect(repository.settings.androidAudioOutput, (
-        driver: AndroidAudioDriver.audiotrack,
-        mode: OpenSlPerformanceMode.none,
-      ));
+      await pick(mode, '省电');
+      expect(
+        repository.settings.androidAudioOutput,
+        defaultAndroidAudioOutput.copyWith(
+          driver: AndroidAudioDriver.audiotrack,
+          mode: AndroidAudioPerformanceMode.powerSaving,
+        ),
+      );
       await pick(driver, 'OpenSL ES');
       expect(
-        tester.widget<DropdownButton<OpenSlPerformanceMode>>(mode).value,
-        OpenSlPerformanceMode.none,
+        tester.widget<DropdownButton<AndroidAudioPerformanceMode>>(mode).value,
+        AndroidAudioPerformanceMode.powerSaving,
       );
+      await pick(mode, '系统默认');
       expect(
-        tester.widget<DropdownButton<OpenSlPerformanceMode>>(mode).onChanged,
-        isNotNull,
+        repository.settings.androidAudioOutput.mode,
+        AndroidAudioPerformanceMode.none,
       );
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -119,29 +176,36 @@ void main() {
       for (final label in [
         '卡片悬停播放',
         '音频输出',
-        'OpenSL ES 性能模式',
+        '音频性能模式',
         defaultAndroidAudioOutput.driverHint,
         defaultAndroidAudioOutput.modeHint,
       ]) {
         expect(tester.getTopLeft(find.text(label)).dx, left, reason: label);
       }
       Finder chip(String label) => find.widgetWithText(ChoiceChip, label);
-      final none = chip('NONE');
-      await tester.ensureVisible(none);
+      final lowLatency = chip('低延迟');
+      await tester.ensureVisible(lowLatency);
       await tester.pumpAndSettle();
-      await tester.tap(none);
+      await tester.tap(lowLatency);
       await tester.pumpAndSettle();
-      expect(tester.widget<ChoiceChip>(none).selected, isTrue);
       final track = chip('AudioTrack');
       await tester.ensureVisible(track);
       await tester.pumpAndSettle();
       await tester.tap(track);
       await tester.pumpAndSettle();
-      expect(tester.widget<ChoiceChip>(none).onSelected, isNull);
-      expect(repository.settings.androidAudioOutput, (
-        driver: AndroidAudioDriver.audiotrack,
-        mode: OpenSlPerformanceMode.none,
-      ));
+      expect(tester.widget<ChoiceChip>(lowLatency).selected, isTrue);
+      final powerSaving = chip('省电');
+      await tester.ensureVisible(powerSaving);
+      await tester.pumpAndSettle();
+      await tester.tap(powerSaving);
+      await tester.pumpAndSettle();
+      expect(
+        repository.settings.androidAudioOutput,
+        defaultAndroidAudioOutput.copyWith(
+          driver: AndroidAudioDriver.audiotrack,
+          mode: AndroidAudioPerformanceMode.powerSaving,
+        ),
+      );
       expect(tester.takeException(), isNull);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -635,7 +699,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         final toggle = find.widgetWithText(SwitchListTile, '全局音量记忆');
-        final slider = find.byType(Slider);
+        final slider = find.byWidgetPredicate(
+          (widget) => widget is Slider && widget.divisions == null,
+        );
         expect(tester.widget<Slider>(slider).onChanged, isNotNull);
         await tester.ensureVisible(toggle);
         await tester.pumpAndSettle();
@@ -761,6 +827,49 @@ void main() {
       );
     }
   }
+  for (final platform in [
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.windows,
+  ]) {
+    testWidgets('swipe volume setting is available on mobile ($platform)', (
+      tester,
+    ) async {
+      final repository = _SettingsRepository();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [settingsRepositoryProvider.overrideWithValue(repository)],
+          child: MaterialApp(
+            builder: AppNoticeHost.builder,
+            home: const Scaffold(
+              body: SettingsScreen(category: SettingsCategory.playback),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final system = find.widgetWithText(ChoiceChip, '系统音量');
+      final player = find.widgetWithText(ChoiceChip, '应用内播放音量');
+      if (platform == TargetPlatform.windows) {
+        expect(system, findsNothing);
+        expect(player, findsNothing);
+        return;
+      }
+      await Scrollable.ensureVisible(tester.element(player), alignment: .5);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(system).selected, isTrue);
+
+      await tester.tap(player);
+      await tester.pumpAndSettle();
+      expect(repository.settings.swipeVolumeTarget, SwipeVolumeTarget.player);
+      expect(tester.widget<ChoiceChip>(player).selected, isTrue);
+
+      repository.failSave = true;
+      await tester.tap(system);
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(player).selected, isTrue);
+    }, variant: TargetPlatformVariant.only(platform));
+  }
   testWidgets(
     'reset requires confirmation, applies defaults and reloads them',
     (tester) async {
@@ -772,6 +881,7 @@ void main() {
         ..settings = defaults.copyWith(
           defaultShowComments: true,
           fullscreenSwipeControls: false,
+          swipeVolumeTarget: SwipeVolumeTarget.player,
           sidebarStyle: SidebarStyle.expanded,
           sidebarCollapsed: true,
           theme: AppThemePreference.dark,
@@ -810,6 +920,7 @@ void main() {
       expect(repository.settings.danmakuFontScale, .6);
       expect(repository.settings.shortcuts.enabled, isTrue);
       expect(repository.settings.fullscreenSwipeControls, isTrue);
+      expect(repository.settings.swipeVolumeTarget, SwipeVolumeTarget.system);
       expect(repository.settings.sidebarStyle, SidebarStyle.compact);
       expect(repository.settings.sidebarCollapsed, isFalse);
       expect(
@@ -866,6 +977,83 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('integrated settings keep actions beside scrollable categories', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 800);
+    addTearDown(tester.view.reset);
+    final integrated = ValueNotifier(true);
+    addTearDown(integrated.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          settingsRepositoryProvider.overrideWithValue(_SettingsRepository()),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: integrated,
+              builder: (_, enabled, _) => PageToolbarLeading(
+                leading: null,
+                integrated: enabled,
+                child: const SettingsScreen(),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final strip = find.byKey(const ValueKey('settings-category-strip'));
+    final title = find.byKey(const ValueKey('settings-page-title'));
+    final reset = find.byKey(const ValueKey('reset-settings'));
+    final export = find.byKey(const ValueKey('export-logs'));
+    final pager = find.byKey(const ValueKey('settings-category-swipe'));
+    final page = tester.element(pager);
+    for (final width in [1200.0, 420.0]) {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      expect(title, findsNothing);
+      final tabs = tester.widget<PagingTabStrip<SettingsCategory>>(
+        find.byType(PagingTabStrip<SettingsCategory>),
+      );
+      expect(tabs.filledSelection, isTrue);
+      if (width == 1200) {
+        expect(tester.getCenter(strip).dx, width / 2);
+      }
+      expect(
+        tester.getRect(strip).right,
+        lessThanOrEqualTo(tester.getRect(reset).left),
+      );
+      for (final action in [reset, export]) {
+        expect(action.hitTestable(), findsOneWidget);
+        expect(tester.getCenter(action).dy, tester.getCenter(strip).dy);
+      }
+    }
+    final category = find.byKey(const ValueKey('settings-category-shortcuts'));
+    await tester.ensureVisible(category);
+    await tester.pumpAndSettle();
+    await tester.tap(category);
+    await tester.pumpAndSettle();
+    for (final enabled in [false, true]) {
+      integrated.value = enabled;
+      await tester.pumpAndSettle();
+      expect(title, enabled ? findsNothing : findsOneWidget);
+      expect(tester.element(pager), same(page));
+      expect(
+        find.byKey(const PageStorageKey('settings-shortcuts')),
+        findsOneWidget,
+      );
+    }
+    await tester.tap(reset);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('title and category strip stay above the scrolling settings', (
     tester,
@@ -1247,7 +1435,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.widget<Slider>(slider).value, 240);
     });
-    testWidgets('sponsor button distance saves 240 px (player: $inPlayer)', (
+    testWidgets('sponsor distance and server save (player: $inPlayer)', (
       tester,
     ) async {
       final repository = _SettingsRepository();
@@ -1275,6 +1463,40 @@ void main() {
         await tester.tap(find.text('空降设置'));
         await tester.pumpAndSettle();
       }
+      final serverTile = find.widgetWithText(ListTile, '服务器 URL');
+      await tester.ensureVisible(serverTile);
+      await tester.pumpAndSettle();
+      expect(find.text('使用默认服务器'), findsOneWidget);
+      await tester.tap(serverTile);
+      await tester.pumpAndSettle();
+
+      final dialog = find.widgetWithText(AlertDialog, '空降助手服务器');
+      final field = find.descendant(
+        of: dialog,
+        matching: find.byType(TextFormField),
+      );
+      final save = find.widgetWithText(FilledButton, '保存');
+      await tester.enterText(field, 'example.com');
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请输入有效的 HTTP 或 HTTPS 地址'), findsOneWidget);
+      expect(repository.settings.sponsorBlockServerUrl, isEmpty);
+
+      const customUrl = 'https://example.com/sponsor';
+      await tester.enterText(field, '$customUrl/');
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(repository.settings.sponsorBlockServerUrl, customUrl);
+      expect(find.text(customUrl), findsOneWidget);
+
+      await tester.tap(serverTile);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, '');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(repository.settings.sponsorBlockServerUrl, isEmpty);
+      expect(find.text('使用默认服务器'), findsOneWidget);
+
       final slider = find.byWidgetPredicate(
         (widget) => widget is Slider && widget.max == 240,
       );
@@ -1398,8 +1620,17 @@ void main() {
       }
       expect(find.text('直播默认清晰度'), findsOneWidget);
       final liveDropdown = find.byKey(const ValueKey('preferred-live-quality'));
+      final liveChoices = find.byWidgetPredicate(
+        (widget) => switch (widget) {
+          Column(children: [Text(data: '直播默认清晰度'), ...]) => true,
+          _ => false,
+        },
+      );
       for (final (label, quality) in [('自动', 0), ('超清', 250)]) {
-        final choice = find.widgetWithText(ChoiceChip, label);
+        final choice = find.descendant(
+          of: liveChoices,
+          matching: find.widgetWithText(ChoiceChip, label),
+        );
         if (inPlayer) {
           await Scrollable.ensureVisible(
             tester.element(liveDropdown),
@@ -1606,7 +1837,8 @@ void main() {
         (dynamic, PlayerControlsMode.dynamic),
         (click, PlayerControlsMode.click),
       ]) {
-        await tester.ensureVisible(choice);
+        await Scrollable.ensureVisible(tester.element(choice), alignment: .5);
+        await tester.pumpAndSettle();
         await tester.tap(choice);
         await tester.pumpAndSettle();
         expect(repository.settings.playerControlsMode, mode);
@@ -1841,6 +2073,14 @@ void main() {
         );
         await tester.pumpAndSettle();
         final toggle = find.widgetWithText(SwitchListTile, '允许多个标签页同时播放');
+        final limit = find.byWidgetPredicate(
+          (widget) => widget is Slider && widget.min == 0 && widget.max == 64,
+        );
+        expect(find.text('多标签页播放容量 · 16 个'), findsOneWidget);
+        expect(
+          tester.widget<Slider>(limit).onChanged != null,
+          mode == WorkspaceNavigationMode.multipleTabs,
+        );
         await tester.ensureVisible(toggle);
         await tester.pumpAndSettle();
         expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
@@ -1865,8 +2105,20 @@ void main() {
         await tester.tap(toggle);
         await tester.pumpAndSettle();
         expect(repository.settings.allowConcurrentPlayback, isTrue);
+        tester.widget<Slider>(limit).onChangeEnd!(8);
+        await tester.pumpAndSettle();
+        expect(repository.settings.playbackTabLimit, 8);
+        tester.widget<Slider>(limit).onChanged!(0);
+        await tester.pump();
+        expect(find.text('多标签页播放容量 · 无限制'), findsOneWidget);
+        expect(repository.settings.playbackTabLimit, 8);
+        tester.widget<Slider>(limit).onChangeEnd!(0);
+        await tester.pumpAndSettle();
+        expect(repository.settings.playbackTabLimit, 0);
         await controller.setNavigationMode(WorkspaceNavigationMode.dualTabs);
         await tester.pumpAndSettle();
+        expect(tester.widget<Slider>(limit).onChanged, isNull);
+        expect(find.text('多标签页播放容量 · 无限制'), findsOneWidget);
         expect(tester.widget<SwitchListTile>(toggle).onChanged, isNull);
         expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
         await controller.setNavigationMode(
@@ -1877,6 +2129,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.widget<SwitchListTile>(toggle).onChanged, isNotNull);
         expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+        expect(tester.widget<Slider>(limit).value, 0);
         expect(tester.takeException(), isNull);
       },
     );
@@ -2059,6 +2312,66 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('featured autoplay saves independently of regular autoplay', (
+    tester,
+  ) async {
+    final repository = _SettingsRepository();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [settingsRepositoryProvider.overrideWithValue(repository)],
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SettingsScreen(category: SettingsCategory.playback),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final featured = find.widgetWithText(SwitchListTile, '精选／上下滑自动播放');
+    await tester.ensureVisible(featured);
+    await tester.pumpAndSettle();
+    await tester.tap(featured);
+    await tester.pumpAndSettle();
+    expect(repository.settings.featuredAutoPlay, isFalse);
+    expect(repository.settings.autoPlay, isTrue);
+    expect(tester.widget<SwitchListTile>(featured).value, isFalse);
+  });
+
+  testWidgets('featured overlay background slider saves 0–100 percent', (
+    tester,
+  ) async {
+    final repository = _SettingsRepository();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [settingsRepositoryProvider.overrideWithValue(repository)],
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SettingsScreen(category: SettingsCategory.playback),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final slider = find.byWidgetPredicate(
+      (widget) => widget is Slider && widget.divisions == 100,
+    );
+    await tester.ensureVisible(slider);
+    final initial = tester.widget<Slider>(slider);
+    expect(initial.min, 0);
+    expect(initial.max, 100);
+    expect(initial.value, 54);
+    for (final opacity in [0.0, 100.0]) {
+      final control = tester.widget<Slider>(slider);
+      control.onChanged!(opacity);
+      await tester.pump();
+      expect(find.text('精选／上下滑背景不透明度 · ${opacity.toInt()}%'), findsOneWidget);
+      control.onChangeEnd!(opacity);
+      await tester.pumpAndSettle();
+      expect(repository.settings.featuredOverlayBackgroundOpacity, opacity);
+      expect(tester.widget<Slider>(slider).value, opacity);
+    }
+  });
+
   testWidgets('default volume saves a continuous dragged value', (
     tester,
   ) async {
@@ -2074,7 +2387,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final slider = find.byType(Slider);
+    final slider = find.byWidgetPredicate(
+      (widget) => widget is Slider && widget.divisions == null,
+    );
     await tester.ensureVisible(slider);
     await tester.pumpAndSettle();
     expect(tester.widget<Slider>(slider).divisions, isNull);

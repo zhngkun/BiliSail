@@ -1,4 +1,7 @@
 import 'package:material_ui/material_ui.dart';
+
+import '../../../shared/ui/television_form_field.dart';
+
 import 'package:flutter/services.dart';
 
 import '../../../domain/recommendation_settings.dart';
@@ -140,6 +143,29 @@ final class _RecommendationSettingsSectionState
                 selected: s.source == source,
                 onSelected: (_) =>
                     _save((current) => current.copyWith(source: source)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        const Text('App 推荐请求列数'),
+        Wrap(
+          key: const ValueKey('recommendation-app-column'),
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final column in appRecommendationColumns)
+              ChoiceChip(
+                label: Text('$column'),
+                selected: s.appColumn == column,
+                onSelected: s.source == RecommendationSource.app
+                    ? (selected) {
+                        if (selected) {
+                          _save(
+                            (current) => current.copyWith(appColumn: column),
+                          );
+                        }
+                      }
+                    : null,
               ),
           ],
         ),
@@ -296,13 +322,16 @@ final class _NumberDialogState extends State<_NumberDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: Text('自定义${widget.title}'),
     content: SizedBox(
       width: 360,
       child: Form(
         key: _form,
-        child: TextFormField(
+        child: adaptiveTextFormField(
+          context,
           key: const ValueKey('recommendation-custom-threshold'),
+          televisionLabel: widget.title,
           controller: _controller,
           autofocus: true,
           keyboardType: TextInputType.number,
@@ -364,13 +393,16 @@ final class _KeywordDialogState extends State<_KeywordDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: Text(widget.category ? '分区关键词过滤' : '标题关键词过滤'),
     content: SizedBox(
       width: 440,
       child: Form(
         key: _form,
-        child: TextFormField(
+        child: adaptiveTextFormField(
+          context,
           key: const ValueKey('recommendation-keywords'),
+          televisionLabel: widget.category ? '分区关键词' : '标题关键词',
           controller: _controller,
           autofocus: true,
           minLines: 4,

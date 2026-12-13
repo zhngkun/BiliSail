@@ -5,11 +5,13 @@ import 'package:bili_player/bili_player.dart' show PlaybackPhase;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/presentation/television_playback_scope.dart';
 import '../../../core/presentation/workspace_activity.dart';
 import '../../../domain/app_failure.dart';
 import '../../../domain/responsive_layout_settings.dart';
 import '../../../shared/ui/playback_layout_builder.dart';
 import '../../../shared/ui/playback_page_commands.dart';
+import '../../../shared/ui/episode_list.dart';
 import '../../../shared/ui/playback_page_layout.dart';
 import '../../../shared/ui/responsive_layout_scope.dart';
 import '../../../shared/ui/state_view.dart';
@@ -248,11 +250,18 @@ final class _OfflineScreenState extends ConsumerState<OfflineScreen> {
 
     return PlaybackLayoutBuilder(
       builder: (context, bounds, listening) {
+        final tv = TelevisionPlaybackScope.maybeOf(context);
         final wide =
+            tv != null ||
             bounds.maxWidth >=
-            ResponsiveLayoutScope.of(context).playbackSideBySideWidth;
-        final showInfo = _showInfo ?? !widget.autoCollapseSidebar;
-        void toggle() => setState(() => _showInfo = !showInfo);
+                ResponsiveLayoutScope.of(context).playbackSideBySideWidth;
+        final showInfo =
+            tv?.showingDetails ?? _showInfo ?? !widget.autoCollapseSidebar;
+        void toggle() {
+          if (tv != null) return tv.toggleDetails();
+          setState(() => _showInfo = !showInfo);
+        }
+
         Widget summary(bool measuring) => OfflineSummary(
           task: selected,
           work: library.workFor(selected.item),
@@ -261,16 +270,57 @@ final class _OfflineScreenState extends ConsumerState<OfflineScreen> {
               setState(() => _descriptionExpanded = !_descriptionExpanded),
         );
         return PlaybackPageCommands(
+          episodePicker: !group.showCurrent
+              ? null
+              : (close) {
+                  final height = episodeTitleHeight(context);
+                  return EpisodeList(
+                    current: entry,
+                    rows: [
+                      for (final member in group.entries)
+                        (
+                          id: member,
+                          height: height,
+                          build: (_) {
+                            final task = member.preferred(selected);
+                            final item = task.item;
+                            final title = item.episodeId != null
+                                ? item.displayPartTitle
+                                : group.kind == OfflineGroupKind.video
+                                ? 'P${item.part.page} ${item.part.title}'
+                                : group.multipartVideos.contains(
+                                        item.video.id.value,
+                                      ) ||
+                                      item.part.page > 1
+                                ? '${item.video.title} · P${item.part.page} ${item.part.title}'
+                                : item.video.title;
+                            return EpisodeTitle(
+                              title,
+                              selected: member == entry,
+                              onTap: () {
+                                close();
+                                if (member != entry) unawaited(_select(task));
+                              },
+                            );
+                          },
+                        ),
+                    ],
+                  );
+                },
           previousPart: () => step(-1),
           nextPart: () => step(1),
+          hasPrevious: group.adjacent(entry, -1) != null,
           hasNext: group.adjacent(entry, 1) != null,
           onCompleted: () => step(1, completed: true),
           onLoopCompleted: () => step(1, completed: true, loop: true),
           toggleInfo: toggle,
-          toggleDescription: () => setState(() {
-            _showInfo = true;
-            _descriptionExpanded = !_descriptionExpanded;
-          }),
+          toggleDescription: () {
+            if (tv != null && !showInfo) tv.toggleDetails();
+            setState(() {
+              if (tv == null) _showInfo = true;
+              _descriptionExpanded = !_descriptionExpanded;
+            });
+          },
           child: PlaybackLayoutSnapshot(
             builder: (context, dimensions, _) => PlaybackPageLayout(
               splitPage: group.kind == OfflineGroupKind.season

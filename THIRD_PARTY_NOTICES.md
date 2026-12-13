@@ -71,6 +71,8 @@ Windows 保留以下 PiliPlus 核心／视频／库插件和 ANGLE 来源，完�
 
 ## 2026-10-26 iOS 与 Linux 预览包
 
+Linux 的现行 libmpv 随应用从固定源码构建，包含 Wayland HDR 上下文、逐帧 RPU 检查和实际 HDMI 端口探测。构建脚本、补丁、输入版本及版权文本随包置于 `data/licenses/mpv/linux/`。[当前 Linux 来源](linux/native/mpv/SOURCE.md)
+
 iOS 原生播放器沿用锁定 media-kit 依赖，独立 bili_mux 继续从固定 FFmpeg 源码构建，原始归档与构建材料随 `.mux-source.zip` 提供。Linux 从 Ubuntu 24.04 软件源安装 libmpv，使用 linuxdeploy 收集运行依赖；这些二进制不沿用 Windows LGPL 资产的配置声明，各自许可以包内 `usr/share/doc/bilisail/dependencies/*.copyright` 为准，`packages.tsv` 记录实际 binary/source 名称与版本。正式分发仍需归档实际子依赖的对应源码和许可材料。
 
 打包工具 [linuxdeploy 1-alpha-20251107-1](https://github.com/linuxdeploy/linuxdeploy/releases/tag/1-alpha-20251107-1) 及 [GTK 部署 hook](https://github.com/linuxdeploy/linuxdeploy-plugin-gtk/tree/7a3fbc31a9e5075073ff8790f26effbac5f84453) 固定版本／提交和 SHA-256。GTK hook 的运行时脚本随包保留其来源许可，工具许可不替代所打包库的许可。Linux 禁用 WebView 的适配为本项目独立编写，没有复制上游或 PiliPlus 应用源码。平台与验收边界见[iOS／Linux 记录](docs/validation/ios-linux.md)。
@@ -84,7 +86,7 @@ iOS 原生播放器沿用锁定 media-kit 依赖，独立 bili_mux 继续从固�
 
 2026-10-07 应用启动图标已改为按“BiliSail / 哔帆”设计的小电视与船帆角标，由内置 `image_gen` 辅助生成，替代原 UWP 启动图标。当前默认采用第二轮 C 版，保留三个候选方案和第一版帆船方案。2026-10-30 按用户要求另加入可选粉红小电视，矢量取自 Simple Icons 固定提交 `90646e4bf7f3b89df6c37e65baf3e7bc759a517c` 的 `icons/bilibili.svg`，按源项目 CC0 使用，保留[许可原文](assets/branding/bilibili_LICENSE.md)并在“关于 → 许可证”展示；仅改变填色、边距和输出尺寸，不打包蓝色版本。具体来源、摘要和采用边界见[品牌资源说明](assets/branding/README.md)。CC0 不授予商标权，Bilibili 标识权利仍归其权利人；本应用仍为独立第三方客户端，不构成官方授权、合作或背书。业务图标的既有来源登记不变。
 
-空降助手可选访问 [BilibiliSponsorBlock API](https://github.com/hanydd/BilibiliSponsorBlock/wiki/API) 的 `bsbsb.top` 服务，默认关闭。客户端按公开协议独立实现，无第三方源码或资源复制；只读查询不携带 Bilibili 凭据。服务范围、字段与未在线验证项见 [验证记录](docs/validation/ui-controls.md)。
+空降助手默认向 `https://bsb.prts.cc` 发起无 Bilibili 凭据的只读查询。客户端按公开协议独立实现。详见 [BilibiliSponsorBlock API](https://github.com/hanydd/BilibiliSponsorBlock/wiki/API) 和 [验证记录](docs/validation/ui-controls.md)。
 
 ## 直接组件
 
@@ -131,4 +133,4 @@ media_kit 的 Dart 包许可不能替代 mpv、FFmpeg、ANGLE 和其子依赖的
 
 ## Apple HDR 视频与 JOC 验证依赖
 
-macOS、iOS 应用嵌入固定的 Mpv 动态框架，包含 FFmpeg、libplacebo 和 MoltenVK。发布归档附组件来源、固定摘要和重建配方。许可文本以 `MediaLicenses.txt` 随应用资源分发。[macOS 原生依赖](https://github.com/CKopoer/libmpv-darwin-build/releases/tag/macos-coreaudio-route-2026-11-29) · [iOS 原生依赖](https://github.com/CKopoer/libmpv-darwin-build/releases/tag/ios-audiounit-route-2026-11-29) · [组件许可](apple/MediaLicenses.txt)
+macOS、iOS 应用嵌入固定的 Mpv 动态框架，包含 FFmpeg、libplacebo 和 MoltenVK。发布归档附组件来源、固定摘要和重建配方。许可文本以 `MediaLicenses.txt` 随应用资源分发。[Apple 原生依赖](https://github.com/CKopoer/libmpv-darwin-build/releases/tag/apple-videotoolbox-dovi-2026-12-03) · [组件许可](apple/MediaLicenses.txt)

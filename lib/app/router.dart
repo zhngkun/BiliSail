@@ -11,6 +11,7 @@ import 'package:go_router/go_router.dart';
 
 import '../shared/ui/app_dialog.dart';
 import '../shared/ui/app_notice.dart';
+import '../shared/ui/page_toolbar.dart';
 import '../domain/article_address.dart';
 import '../domain/video.dart';
 import '../features/downloads/domain/download_models.dart';
@@ -23,7 +24,6 @@ import '../core/platform/window_size_policy.dart';
 import '../core/presentation/page_back_scope.dart';
 import '../features/profile/domain/profile_repository.dart';
 import '../features/messages/application/messages_controller.dart';
-import '../features/messages/domain/message_target.dart';
 import '../features/messages/presentation/messages_screen.dart';
 import '../features/profile/application/profile_controller.dart';
 import '../features/profile/presentation/profile_screen.dart';
@@ -31,7 +31,6 @@ import '../features/dynamic/presentation/dynamic_detail_screen.dart';
 import '../features/article/presentation/article_screen.dart';
 import '../features/article/presentation/article_collection_screen.dart';
 import '../features/dynamic/application/dynamic_topic_controller.dart';
-import '../features/dynamic/domain/dynamic_link.dart';
 import '../features/dynamic/presentation/dynamic_topic_screen.dart';
 import '../core/input/input_stroke.dart';
 import '../core/input/shortcut_dispatcher.dart';
@@ -48,7 +47,6 @@ import '../features/video/application/video_extras_controller.dart';
 import '../features/playback/application/playback_session.dart';
 import '../features/playback/application/playback_manager.dart';
 import '../features/auth/application/auth_controller.dart';
-import '../features/comments/application/comment_link_resolver.dart';
 import '../domain/content_link.dart';
 import '../shared/ui/content_link_scope.dart';
 import '../features/auth/presentation/account_button.dart';
@@ -130,9 +128,7 @@ GoRouter createBiliRouter({
         builder: (context, ref, _) {
           final settings =
               ref.watch(settingsControllerProvider).value ??
-              AppSettings.defaults(
-                navigationMode: defaultWorkspaceNavigationMode,
-              );
+              const AppSettings.defaults();
           return BiliAppShell(
             playbackManager: ref.watch(playbackManagerProvider),
             accountIdentity: accountBuilder == null
@@ -147,6 +143,7 @@ GoRouter createBiliRouter({
                     ),
                   ),
             navigationMode: settings.navigationMode,
+            playbackTabLimit: settings.playbackTabLimit,
             closeTabOnMiddleClick: settings.closeTabOnMiddleClick,
             closeTabOnRightClick: settings.closeTabOnRightClick,
             closeTabOnDoubleClick: settings.closeTabOnDoubleClick,
@@ -180,12 +177,14 @@ GoRouter createBiliRouter({
             playbackWindowBuilder: playbackWindowBuilder,
             onActivateBrowser: onActivateBrowser,
             onExitRequested: onExitRequested,
-            pageScopeBuilder: (context, tab, child) => _WorkspacePageScope(
-              tab: tab,
-              observeAccount: accountBuilder != null,
-              allowConcurrentPlayback: settings.concurrentPlaybackEnabled,
-              child: child,
-            ),
+            pageScopeBuilder: (tab, child, openContentLink) =>
+                _WorkspacePageScope(
+                  tab: tab,
+                  observeAccount: accountBuilder != null,
+                  allowConcurrentPlayback: settings.concurrentPlaybackEnabled,
+                  openContentLink: openContentLink,
+                  child: child,
+                ),
             pageBuilder: (context, tab) => _WorkspacePage(
               tab: tab,
               playerBuilder: playerBuilder,
@@ -251,11 +250,13 @@ final class _WorkspacePageScope extends ConsumerWidget {
     required this.tab,
     required this.observeAccount,
     required this.allowConcurrentPlayback,
+    required this.openContentLink,
     required this.child,
   });
   final WorkspaceTab tab;
   final bool observeAccount, allowConcurrentPlayback;
   final Widget child;
+  final ValueChanged<String> openContentLink;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final playback = ref.watch(playbackManagerProvider);
@@ -293,9 +294,11 @@ final class _WorkspacePageScope extends ConsumerWidget {
       // guest. Include the epoch so cancelled pages restart in that case too.
       key: ValueKey(account),
       overrides: [
-        commentVideoNavigatorProvider.overrideWithValue(
-          (video) => context.go('/video/${video.value}'),
-        ),
+        workspaceContentLinksProvider.overrideWith((ref) {
+          final links = WorkspaceContentLinks(openContentLink);
+          ref.onDispose(links.cancelPending);
+          return links;
+        }),
         if (playback != null)
           playbackSessionProvider.overrideWith((ref) {
             final session = playback.acquire(tab.id);
@@ -523,6 +526,9 @@ final class _WorkspacePage extends ConsumerWidget {
     ),
   );
 
+  void _searchVideoTag(BuildContext context, String tag) =>
+      context.go(Uri(path: '/search', queryParameters: {'q': tag}).toString());
+
   Widget _featuredPage(BuildContext context, Uri location) => Consumer(
     builder: (context, ref, _) {
       final repo = ref.watch(feedRepositoryProvider);
@@ -547,7 +553,15 @@ final class _WorkspacePage extends ConsumerWidget {
 
       RecommendationPlaybackContext? recommendation;
       FeaturedSeed? seed;
-      if (location.pathSegments.first == 'story') {
+      final origin = Uri.tryParse(query['returnTo'] ?? '');
+      final isStory = location.pathSegments.first == 'story';
+      final returnsToVideo =
+          isStory &&
+          origin != null &&
+          !origin.hasScheme &&
+          !origin.hasAuthority &&
+          origin.path == '/video/${location.pathSegments.last}';
+      if (isStory) {
         final id = VideoId(location.pathSegments.last);
         if (!id.isValid) return const StateView.empty(message: '视频地址无效');
         recommendation = ref
@@ -562,15 +576,9 @@ final class _WorkspacePage extends ConsumerWidget {
           cid: numeric('cid'),
           aid: numeric('aid'),
           trackId: recommendation?.trackId,
+          storyCard: returnsToVideo ? null : recommendation?.storyCard,
         );
       }
-      final origin = Uri.tryParse(query['returnTo'] ?? '');
-      final returnsToVideo =
-          seed != null &&
-          origin != null &&
-          !origin.hasScheme &&
-          !origin.hasAuthority &&
-          origin.path == '/video/${seed.video.value}';
       void restoreVideo() {
         if (!returnsToVideo) return;
         final page = WorkspacePageNavigation.maybeOf(context);
@@ -582,6 +590,7 @@ final class _WorkspacePage extends ConsumerWidget {
       }
 
       return FeaturedVideoScreen(
+        onSearchTag: (tag) => _searchVideoTag(context, tag),
         onReturnToVideo: returnsToVideo ? restoreVideo : null,
         key: ValueKey((source, identityRevision, settings.filterKey, seed)),
         createController: () => FeaturedFeedController(
@@ -640,33 +649,13 @@ final class _WorkspacePage extends ConsumerWidget {
       builder: (_) => const AccountDialog(),
     ),
     onOpenUser: (user) => context.openWorkspaceLink('/user/${user.value}'),
-    onOpenTarget: (target) {
-      final location = messageWorkspaceLocation(target);
-      if (location != null) {
-        final uri = Uri.parse(location);
-        final hasPosition =
-            uri.queryParameters.containsKey('comment_root_id') ||
-            uri.queryParameters.containsKey('start_progress');
-        context.openWorkspaceLink(
-          hasPosition
-              ? uri
-                    .replace(
-                      queryParameters: {
-                        ...uri.queryParameters,
-                        'message_request':
-                            '${DateTime.now().microsecondsSinceEpoch}',
-                      },
-                    )
-                    .toString()
-              : location,
-        );
-      } else if (!WorkspaceLinkScope.openingInBackground) {
-        ProviderScope.containerOf(
-          context,
-          listen: false,
-        ).read(externalLinkOpenerProvider)(target);
-      }
-    },
+    onOpenTarget: (target) => context.openBilibiliLink(
+      target,
+      openExternal: ProviderScope.containerOf(
+        context,
+        listen: false,
+      ).read(externalLinkOpenerProvider),
+    ),
   );
 
   Widget _settingsPage(BuildContext context, Uri uri) {
@@ -689,7 +678,8 @@ final class _WorkspacePage extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (canReturn) BackButton(onPressed: back),
+          if (canReturn && !PageToolbarLeading.integratedOf(context))
+            BackButton(onPressed: back),
           Expanded(
             child: SettingsScreen(
               key: PageStorageKey('settings-${tab.id}'),
@@ -950,14 +940,7 @@ final class _WorkspacePage extends ConsumerWidget {
                     address: address,
                     onOpenUser: (user) =>
                         context.openWorkspaceLink('/user/${user.value}'),
-                    onOpenLink: (target) {
-                      final location = messageWorkspaceLocation(target);
-                      if (location != null) {
-                        context.openWorkspaceLink(location);
-                      } else {
-                        unawaited(_openWebLink(context, target));
-                      }
-                    },
+                    onOpenLink: context.openBilibiliLink,
                     onOpenWeb: (target) => _openWebLink(context, target),
                     onLogin: () => showAppDialog<void>(
                       context: context,
@@ -973,29 +956,7 @@ final class _WorkspacePage extends ConsumerWidget {
                         context.openWorkspaceLink('/user/${user.value}'),
                     onOpenVideo: (video) =>
                         context.openWorkspaceLink('/video/${video.id.value}'),
-                    onOpenLink: (target) async {
-                      final location = messageWorkspaceLocation(target);
-                      if (location != null) {
-                        context.openWorkspaceLink(location);
-                        return;
-                      }
-                      final topic = dynamicTopicId(target);
-                      if (topic != null) {
-                        context.openWorkspaceLink('/topic/$topic');
-                        return;
-                      }
-                      final query = dynamicSearchQuery(target);
-                      if (query != null) {
-                        context.openWorkspaceLink(
-                          Uri(
-                            path: '/search',
-                            queryParameters: {'q': query},
-                          ).toString(),
-                        );
-                        return;
-                      }
-                      await _openWebLink(context, target);
-                    },
+                    onOpenLink: context.openBilibiliLink,
                     onLogin: () => showAppDialog<void>(
                       context: context,
                       builder: (_) => const AccountDialog(),
@@ -1010,40 +971,7 @@ final class _WorkspacePage extends ConsumerWidget {
                         context.openWorkspaceLink('/user/${user.value}'),
                     onOpenVideo: (video) =>
                         context.openWorkspaceLink('/video/${video.id.value}'),
-                    onOpenLink: (target) async {
-                      if (context.openArticleOrCourseLink(target)) return;
-                      final query = dynamicSearchQuery(target);
-                      if (query != null) {
-                        context.openWorkspaceLink(
-                          Uri(
-                            path: '/search',
-                            queryParameters: {'q': query},
-                          ).toString(),
-                        );
-                        return;
-                      }
-                      final topic = dynamicTopicId(target),
-                          video = dynamicVideo(target),
-                          room = dynamicLiveRoom(target);
-                      final pgc = dynamicPgcRoute(target);
-                      if (topic != null) {
-                        context.openWorkspaceLink('/topic/$topic');
-                        return;
-                      }
-                      if (video != null) {
-                        context.openWorkspaceLink('/video/${video.value}');
-                        return;
-                      }
-                      if (room != null) {
-                        context.openWorkspaceLink('/live/${room.value}');
-                        return;
-                      }
-                      if (pgc != null) {
-                        context.openWorkspaceLink(pgc);
-                        return;
-                      }
-                      await _openWebLink(context, target);
-                    },
+                    onOpenLink: context.openBilibiliLink,
                     onLogin: () => showAppDialog<void>(
                       context: context,
                       builder: (_) => const AccountDialog(),
@@ -1146,6 +1074,10 @@ final class _WorkspacePage extends ConsumerWidget {
                 if (tab.isLive) {
                   return LiveScreen(
                     key: PageStorageKey(('live', tab.id, account)),
+                    onLogin: () => showAppDialog<void>(
+                      context: context,
+                      builder: (_) => const AccountDialog(),
+                    ),
                     roomId: uri.pathSegments.last,
                     onTitleAvailable: WorkspacePageNavigation.maybeOf(context)
                         ?.updateTitle,
@@ -1193,16 +1125,6 @@ final class _WorkspacePage extends ConsumerWidget {
                               context.openWorkspaceLink('/live/${room.value}'),
                           onOpenSeason: (id) =>
                               context.openWorkspaceLink('/pgc/season/$id'),
-                          onOpenEpisode: (id) =>
-                              context.openWorkspaceLink('/pgc/episode/$id'),
-                          onOpenTopic: (id) =>
-                              context.openWorkspaceLink('/topic/$id'),
-                          onSearchQuery: (query) => context.openWorkspaceLink(
-                            Uri(
-                              path: '/search',
-                              queryParameters: {'q': query},
-                            ).toString(),
-                          ),
                           onLogin: () => showAppDialog<void>(
                             context: context,
                             builder: (_) => const AccountDialog(),
@@ -1250,12 +1172,7 @@ final class _WorkspacePage extends ConsumerWidget {
                               ),
                           actionsBuilder: actionsBuilder,
                           menuBuilder: menuBuilder,
-                          onSearchTag: (tag) => context.go(
-                            Uri(
-                              path: '/search',
-                              queryParameters: {'q': tag},
-                            ).toString(),
-                          ),
+                          onSearchTag: (tag) => _searchVideoTag(context, tag),
                           onOpenUser: (user) =>
                               context.openWorkspaceLink('/user/${user.value}'),
                           onLogin: observeAccount
@@ -1329,10 +1246,13 @@ final class _WorkspacePage extends ConsumerWidget {
                           },
                           onOpenQueueVideo: queue == null
                               ? null
-                              : (video) {
+                              : (video, cid) {
                                   final target = Uri(
                                     path: '/video/${video.value}',
-                                    queryParameters: {'queue': queue.id},
+                                    queryParameters: {
+                                      'queue': queue.id,
+                                      'cid': ?cid,
+                                    },
                                   );
                                   final navigation =
                                       WorkspacePageNavigation.maybeOf(context);

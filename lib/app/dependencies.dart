@@ -5,13 +5,17 @@ import 'video_card_watch_later.dart';
 import 'dart:async';
 
 import '../core/platform/app_request_device.dart';
+import '../core/platform/casting_support.dart';
 import '../core/platform/live_network.dart';
+import '../core/platform/playback_network.dart';
+import '../features/playback/application/vod_route_health.dart';
 import '../core/platform/playback_audio_focus.dart';
 
 import 'dart:io';
 
 import 'package:bili_api/bili_api.dart';
 import 'package:bili_player/bili_player.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as path;
@@ -93,8 +97,8 @@ import '../features/video/data/api_collection_subscription_repository.dart';
 import '../features/video/application/video_comments_controller.dart';
 import '../features/comments/data/api_comments_repository.dart';
 import '../features/comments/application/comments_controller.dart';
-import '../features/comments/application/comment_link_resolver.dart';
-import '../features/comments/data/public_comment_video_link_repository.dart';
+import '../shared/application/bilibili_link_resolver.dart';
+import '../shared/data/public_bilibili_link_repository.dart';
 import '../features/article/application/article_provider.dart';
 import '../features/article/data/api_article_repository.dart';
 import '../features/dynamic/application/dynamic_actions_controller.dart';
@@ -141,6 +145,7 @@ import '../features/settings/data/installed_app_version.dart';
 import '../features/settings/data/sqlite_update_check_store.dart';
 import '../features/settings/application/system_fonts_controller.dart';
 import '../features/settings/data/sqlite_settings_repository.dart';
+import '../core/platform/android_device.dart';
 import 'platform_defaults.dart';
 import '../features/playback/application/playback_viewers_controller.dart';
 import '../features/playback/application/casting_controller.dart';
@@ -172,8 +177,10 @@ class AppDependencies {
     this._downloadAccountSubscription,
     this._downloadDiagnosticSubscription,
     this._appRecommendationCredentials,
+    this.androidDevice,
   );
 
+  final AndroidDevice? androidDevice;
   final AppDatabase database;
   final ApiRequests requests;
   final BiliApiClient api;
@@ -185,6 +192,7 @@ class AppDependencies {
     accountScope: () => session.accountScope,
     accountChanges: session.changes,
     sessionCredentials: session,
+    onAuthorizationRejected: session.appAuthorizationRejected,
   );
   final SqliteLibraryRepository library;
   final ApiPlaybackRepository _playbackRepository;
@@ -279,14 +287,30 @@ class AppDependencies {
     final webDevice = WebDeviceStore(
       SystemCredentialStore(keyPrefix: 'bilisail.web_device.v1'),
     );
+    late final SessionRepository session;
     final api = BiliApiClient(
+      onGrpcAuthenticationFailure: (token) =>
+          session.appAuthorizationRejected(token),
+      grpcIdentity: () {
+        final app = session.appCredentials;
+        if (app == null ||
+            app.invalid ||
+            session.accountScope != 'user:${app.mid}') {
+          return null;
+        }
+        return ApiGrpcIdentity(
+          mid: app.mid,
+          accessToken: app.accessToken,
+          buvid: app.buvid,
+          expiresAt: app.expiresAt,
+        );
+      },
       loadAppDevice: const AppRequestDevice().load,
       sessionProvider: requests,
       prepareWebRequests: true,
       loadWebDevice: webDevice.load,
       saveWebDevice: webDevice.save,
     );
-    late final SessionRepository session;
     late final AppDependencies dependencies;
     final library = SqliteLibraryRepository(
       database,
@@ -294,14 +318,31 @@ class AppDependencies {
     );
     final sponsorTransport = DioApiTransport();
     final playbackLog = await PlaybackDiagnosticLog.create();
+    final device = Platform.isAndroid ? AndroidDevice() : null;
+    await device?.initialize();
+    final profile = device?.value;
+    final television =
+        profile != null && (profile.leanback || profile.television);
     final settings = SqliteSettingsRepository(
       database,
-      defaultNavigationMode: defaultWorkspaceNavigationMode,
+      defaultOrientation: orientationForPlatform(
+        defaultTargetPlatform,
+        television: television,
+      ),
       defaultRecommendationSource: defaultRecommendationSource,
       defaultShortcuts: defaultShortcuts,
       defaultHighEnergyProgressEnabled: defaultHighEnergyProgressEnabled,
       defaultDanmakuArea: defaultDanmakuArea,
       defaultDanmakuFontScale: defaultDanmakuFontScale,
+      androidDanmakuDefaults: device == null
+          ? null
+          : (
+              detectedTelevision: television,
+              televisionScale: danmakuFontScaleForPlatform(
+                defaultTargetPlatform,
+                television: true,
+              ),
+            ),
       defaultPlayerControlsMode: defaultPlayerControlsMode,
       defaultVideoCardHoverPlayback: defaultVideoCardHoverPlayback,
       defaultHomeCardCoverRatio: defaultHomeCardCoverRatio,
@@ -329,6 +370,9 @@ class AppDependencies {
     final iosDownloadPhotos = Platform.isIOS
         ? IosDownloadPhotosExporter(coreLog)
         : null;
+    final directoryAccess = Platform.isMacOS
+        ? MacOSDownloadDirectoryAccess()
+        : null;
     late final SqliteDownloadRepository downloads;
     downloads = SqliteDownloadRepository(
       database,
@@ -346,6 +390,8 @@ class AppDependencies {
       onMergedDownloadCompleted: iosDownloadPhotos?.save,
       defaultDirectory: const FileAccessService().defaultDownloadDirectory,
       files: DownloadFileStore(
+        restoreDirectoryAccess: directoryAccess?.restore,
+        rememberDirectoryAccess: directoryAccess?.remember,
         trustedDocumentsDirectory:
             const FileAccessService().trustedDownloadDocumentsDirectory,
       ),
@@ -375,6 +421,9 @@ class AppDependencies {
       );
     });
     final playbackRateMemory = PlaybackRateMemory();
+    final vodRouteHealth = VodRouteHealth(
+      readNetwork: playbackNetworkFingerprint,
+    );
     final playbackListeningMode = PlaybackListeningMode();
     final playbackVolumeMemory = PlaybackVolumeMemory(
       savedVolume: await settings.loadRememberedVolume(),
@@ -417,6 +466,12 @@ class AppDependencies {
           cardPreviews: Platform.isWindows ? cardPreviews : null,
           sleepTimer: sleepTimer,
           rateMemory: playbackRateMemory,
+          vodRouteHealth: vodRouteHealth,
+          onRouteOpened: (generation, route) {
+            if (playbackSession.engine case final MediaKitEngine active) {
+              playbackLog?.recordRoute(active.diagnosticId, generation, route);
+            }
+          },
           volumeMemory: playbackVolumeMemory,
           listeningMode: playbackListeningMode,
           sponsorRepository: ApiSponsorRepository(
@@ -429,6 +484,8 @@ class AppDependencies {
           historyRepository: ApiPlaybackHistoryRepository(
             PlaybackHistoryClient(api),
             requests,
+            loadAppIdentity: () =>
+                dependencies.appRecommendationIdentity.requestIdentity(),
             accountScope: () => session.accountScope,
           ),
           sessionEpoch: () => requests.sessionEpoch,
@@ -522,6 +579,7 @@ class AppDependencies {
       downloadDiagnosticSubscription,
       appRecommendationCredentials ??
           SystemCredentialStore(keyPrefix: 'bilisail.app_recommendation.v1'),
+      device,
     );
     if (coreLog != null) {
       androidDownloadStorage?.startMediaScanLogging(coreLog);
@@ -539,10 +597,18 @@ class AppDependencies {
     return ProviderScope(
       overrides: [
         logExportRepositoryProvider.overrideWithValue(logExports),
-        commentVideoLinkRepositoryProvider.overrideWithValue(
-          PublicCommentVideoLinkRepository(api, requests),
+        bilibiliLinkRepositoryProvider.overrideWithValue(
+          PublicBilibiliLinkRepository(api, requests),
         ),
         downloadRepositoryProvider.overrideWithValue(downloads),
+        if (files.downloadDirectoryPicker case final pick?)
+          downloadDirectoryPickerProvider.overrideWithValue(
+            DownloadDirectoryChooser(
+              pick: pick,
+              pickerOnly: files.requiresDownloadDirectoryPicker,
+              discard: Platform.isMacOS ? files.discardDownloadDirectory : null,
+            ),
+          ),
         publicDownloadStorageProvider.overrideWithValue(
           _androidDownloadStorage,
         ),
@@ -556,7 +622,11 @@ class AppDependencies {
           ),
         ),
         castDeviceRepositoryFactoryProvider.overrideWithValue(
-          DlnaCastRepository.new,
+          () => DlnaCastRepository(
+            enableMulticastReception: Platform.isAndroid
+                ? enableAndroidCastMulticast
+                : null,
+          ),
         ),
         castLifetimeTrackerProvider.overrideWithValue(requests.trackLifetime),
         playbackViewerRepositoryProvider.overrideWithValue(_playbackRepository),
@@ -715,6 +785,7 @@ class AppDependencies {
             VideoActionsClient(api),
             requests,
             accountScope: () => session.accountScope,
+            appCredentials: () => session.appCredentials,
           ),
         ),
         featuredPlayInfoPreparationProvider.overrideWithValue(
@@ -832,9 +903,12 @@ class AppDependencies {
           const NativeSystemFontCatalog(),
         ),
         authRepositoryProvider.overrideWithValue(session),
-        originalImageRepositoryProvider.overrideWithValue(
-          NetworkOriginalImageRepository(),
-        ),
+        originalImageRepositoryProvider.overrideWith((ref) {
+          ref.watch(imageViewerSessionProvider);
+          final transport = PublicImageTransport();
+          ref.onDispose(transport.close);
+          return NetworkOriginalImageRepository(loader: transport.load);
+        }),
         if (Platform.isIOS || Platform.isLinux)
           commentImageSaverProvider.overrideWithValue(saveCommentImageFile),
         imageExportServiceProvider.overrideWithValue(
@@ -842,7 +916,9 @@ class AppDependencies {
         ),
         imageViewerSessionProvider.overrideWith(
           (ref) => ref.watch(
-            authControllerProvider.select((state) => (state.status, state.mid)),
+            authControllerProvider.select(
+              (state) => (state.status, state.mid, requests.sessionEpoch),
+            ),
           ),
         ),
         playbackManagerProvider.overrideWithValue(playback),
@@ -855,6 +931,7 @@ class AppDependencies {
 
   Future<void> _close() async {
     coreLog?.record(CoreDiagnosticEvent.shutdown);
+    androidDevice?.dispose();
     updates.close();
     try {
       await _downloadAccountSubscription.cancel();

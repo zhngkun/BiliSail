@@ -26,10 +26,12 @@ void main() {
   late SessionRepository session;
   late AppDatabase database;
   late AppRecommendationIdentityStore identity;
+  Future<void> Function()? cleanup;
   var appDeviceLoads = 0;
   setUp(() async {
     transport = _Transport();
     secure = _Secure();
+    cleanup = null;
     appDeviceLoads = 0;
     final requests = ApiRequests();
     database = AppDatabase(NativeDatabase.memory());
@@ -38,7 +40,9 @@ void main() {
       api: BiliApiClient(transport: transport, sessionProvider: requests),
       requests: requests,
       credentials: secure,
-      onSessionChanged: (_) async {},
+      onSessionChanged: (_) async {
+        await cleanup?.call();
+      },
       loginClientFactory: () => BiliApiClient(transport: transport),
       loadAppDevice: () async {
         appDeviceLoads++;
@@ -50,6 +54,7 @@ void main() {
       database: database,
       credentials: _Secure(),
       sessionCredentials: session,
+      onAuthorizationRejected: session.appAuthorizationRejected,
       accountScope: () => session.accountScope,
       accountChanges: session.changes,
     );
@@ -60,19 +65,19 @@ void main() {
     session.api.close();
     await database.close();
   });
-  Future<void> oldSession() async {
+  String savedSession({Map<String, Object?>? app}) {
     final jar = ApiCookieJar()
       ..receive(Uri.https('passport.bilibili.com', '/'), [
         'SESSDATA=fixture; Domain=.bilibili.com; Path=/; Secure',
         'bili_jct=fixture-csrf; Domain=.bilibili.com; Path=/; Secure',
       ]);
-    secure.value = jsonEncode({
-      'version': 1,
+    return jsonEncode({
+      'version': app == null ? 1 : 2,
       'mid': '42',
       'name': 'fixture',
       'cookies': jar.exportForSecureStorage(),
+      'app': ?app,
     });
-    await session.restore();
   }
 
   test(
@@ -190,7 +195,7 @@ void main() {
         expect(transport.verificationSmsForm!['gee_challenge'], 'sms-proof');
         expect(transport.verificationSmsForm!['tmp_code'], 'fixture-temp');
         expect(transport.verificationSmsForm!['sms_type'], 'loginTelCheck');
-        expect(transport.verificationSmsHeaders!['app-key'], 'android_hd');
+        expect(transport.verificationSmsHeaders!['app-key'], 'android64');
         expect(transport.verificationSmsHeaders!['buvid'], _device);
         expect(transport.verificationSmsHeaders!['Referer'], _verificationUrl);
         final complete = await session.verifyLoginPhone(attempt, '123456');
@@ -222,7 +227,7 @@ void main() {
           isA<AppFailure>().having(
             (e) => e.message,
             'message',
-            '当前人机验证类型暂不可用，请使用扫码登录或官网登录',
+            '当前人机验证类型暂不可用，请使用扫码登录',
           ),
         ),
       );
@@ -407,6 +412,20 @@ void main() {
       isFalse,
     );
   });
+  test(
+    'only a rejection of the current feed grant triggers Passport',
+    () async {
+      await session.signIn();
+      final original = session.appCredentials;
+      await identity.invalidateAuthorization(rejectedToken: 'previous-grant');
+      expect(transport.paths, isNot(contains('/x/passport-login/oauth2/info')));
+      await identity.invalidateAuthorization(rejectedToken: 'fixture-app');
+      await session.checkAppSession();
+      expect(transport.paths.last, '/x/passport-login/oauth2/info');
+      expect(session.appCredentials, same(original));
+      expect(session.current.appSessionAvailable, isTrue);
+    },
+  );
   test('unified secure snapshot restores both identities', () async {
     await session.signIn();
     final saved = secure.value;
@@ -416,40 +435,104 @@ void main() {
     expect(secure.value, saved);
   });
   test(
-    'old Web session remains usable and does not obtain a token automatically',
+    'restoring a pre-upgrade App session keeps its token and device',
     () async {
-      await oldSession();
-      final previous = secure.value;
-      await session.signIn();
+      final saved = savedSession(
+        app: {
+          'mid': '42',
+          'accessToken': 'fixture-old-app',
+          'refreshToken': 'fixture-old-refresh',
+          'expiresAtMillis': DateTime.now()
+              .add(const Duration(days: 30))
+              .millisecondsSinceEpoch,
+          'buvid': _device,
+          'invalid': false,
+        },
+      );
+      secure.value = saved;
+      await session.restore();
       expect(session.current.isSignedIn, isTrue);
-      expect(session.current.appSessionAvailable, isFalse);
-      expect(secure.value, previous);
-      expect(transport.paths, ['/x/web-interface/nav']);
+      expect(session.current.appSessionAvailable, isTrue);
+      expect((await identity.requestIdentity()).accessToken, 'fixture-old-app');
+      expect(session.appCredentials?.refreshToken, 'fixture-old-refresh');
+      expect(session.appCredentials?.buvid, _device);
+      await session.checkAppSession();
+      expect(secure.value, saved);
+      expect(secure.writes, 0);
+      expect(transport.paths, [
+        '/x/web-interface/nav',
+        '/x/passport-login/oauth2/info',
+      ]);
     },
   );
   test(
-    'explicit official Web login commits without App authorization requests',
+    'legacy Cookie-only session restores without requesting App authorization',
     () async {
-      await session.completeWebLogin(session.beginWebLogin()!, const [
-        LoginCookie(
-          name: 'SESSDATA',
-          value: 'fixture',
-          domain: 'bilibili.com',
-          path: '/',
-          hostOnly: false,
-          secure: true,
-        ),
-      ]);
+      final saved = savedSession();
+      secure.value = saved;
+      await session.restore();
+      await session.signIn();
       expect(session.current.isSignedIn, isTrue);
       expect(session.current.appSessionAvailable, isFalse);
       expect(session.appCredentials, isNull);
-      expect(secure.writes, 1);
       expect((await identity.requestIdentity()).accessToken, isNull);
-      expect(jsonDecode(secure.value!).containsKey('app'), isFalse);
+      expect(secure.value, saved);
+      expect(secure.writes, 0);
       expect(appDeviceLoads, 0);
       expect(transport.paths, ['/x/web-interface/nav']);
     },
   );
+  test('late nav cannot promote a cancelled QR login', () async {
+    transport.navGate = Completer<void>();
+    final login = session.signIn();
+    await transport.navStarted.future;
+    session.cancelSignIn();
+    transport.navGate!.complete();
+    await login;
+    expect(session.current.status, AuthStatus.guest);
+    expect(secure.writes, 0);
+    expect(session.appCredentials, isNull);
+    expect(
+      session.api.cookieJar.headerFor(Uri.https('api.bilibili.com', '/')),
+      isNull,
+    );
+  });
+  for (final startNext in [false, true]) {
+    test(
+      'cancelled QR cleanup rolls back before the next login: retry=$startNext',
+      () async {
+        final started = Completer<void>();
+        final gate = Completer<void>();
+        cleanup = () async {
+          started.complete();
+          await gate.future;
+        };
+        final first = session.signIn();
+        await started.future;
+        cleanup = null;
+        session.cancelSignIn();
+        final next = startNext ? session.signIn() : null;
+        gate.complete();
+        await first;
+        if (next != null) await next;
+        expect(secure.deletes, 1);
+        expect(session.current.isSignedIn, startNext);
+        expect(session.current.appSessionAvailable, startNext);
+        expect(secure.value, startNext ? isNotNull : isNull);
+      },
+    );
+  }
+  test('rejected nav prevents QR credential storage', () async {
+    transport.navSignedIn = false;
+    await session.signIn();
+    expect(session.current.status, AuthStatus.failed);
+    expect(secure.writes, 0);
+    expect(session.appCredentials, isNull);
+    expect(
+      session.api.cookieJar.headerFor(Uri.https('api.bilibili.com', '/')),
+      isNull,
+    );
+  });
   test('nav mismatch rejects both new credentials before storing', () async {
     transport.navMid = 7;
     await session.signIn();
@@ -464,48 +547,24 @@ void main() {
     expect(secure.value, isNull);
     expect(transport.paths, hasLength(2));
   });
-  Future<void> browserLogin() =>
-      session.completeWebLogin(session.beginWebLogin()!, const [
-        LoginCookie(
-          name: 'SESSDATA',
-          value: 'fixture',
-          domain: 'bilibili.com',
-          path: '/',
-          hostOnly: false,
-          secure: true,
-        ),
-        LoginCookie(
-          name: 'bili_jct',
-          value: 'fixture-csrf',
-          domain: 'bilibili.com',
-          path: '/',
-          hostOnly: false,
-          secure: true,
-        ),
-      ]);
-  test('Web login restores without App credentials and can load guest App recommendations', () async {
-    await browserLogin();
-    final saved = secure.value;
-    await session.restore();
-    expect(session.current.isSignedIn, isTrue);
-    expect(session.current.appSessionAvailable, isFalse);
-    expect(secure.value, saved);
-    final page =
-        await ApiFeedRepository(
-          session.api,
-          session.requests,
-          appIdentity: identity,
-        ).loadAppRecommendations(
-          request: const AppRecommendationRequest(),
-          cancellation: RequestCancellation(),
-        );
-    expect(page.items.single.id.value, 'BV17x411w7KC');
-    expect(transport.paths, [
-      '/x/web-interface/nav',
-      '/x/web-interface/nav',
-      '/x/v2/feed/index',
-    ]);
-  });
+  test(
+    'legacy Cookie-only session can load guest App recommendations',
+    () async {
+      secure.value = savedSession();
+      await session.restore();
+      final page =
+          await ApiFeedRepository(
+            session.api,
+            session.requests,
+            appIdentity: identity,
+          ).loadAppRecommendations(
+            request: const AppRecommendationRequest(),
+            cancellation: RequestCancellation(),
+          );
+      expect(page.items.single.id.value, 'BV17x411w7KC');
+      expect(transport.paths, ['/x/web-interface/nav', '/x/v2/feed/index']);
+    },
+  );
   test('logout during paired secure write removes both credentials and rejects late promotion', () async {
     secure.gate = Completer<void>();
     final operation = session.signIn();
@@ -528,25 +587,23 @@ void main() {
       expect(session.appCredentials, isNull);
     },
   );
-  test(
-    'device mutation persists token invalidity without losing Web login',
-    () async {
-      await session.signIn();
-      await identity.setBuvid('new_device_0123456789');
-      expect(session.current.isSignedIn, isTrue);
-      expect(session.current.appSessionAvailable, isFalse);
-      expect(jsonDecode(secure.value!)['app']['invalid'], isTrue);
-      await expectLater(identity.requestIdentity(), throwsA(isA<AppFailure>()));
-      await session.restore();
-      expect(session.current.appSessionAvailable, isFalse);
-    },
-  );
+  test('device mutation persists token invalidity without losing the Cookie session', () async {
+    await session.signIn();
+    await identity.setBuvid('new_device_0123456789');
+    expect(session.current.isSignedIn, isTrue);
+    expect(session.current.appSessionAvailable, isFalse);
+    expect(jsonDecode(secure.value!)['app']['invalid'], isTrue);
+    await expectLater(identity.requestIdentity(), throwsA(isA<AppFailure>()));
+    await session.restore();
+    expect(session.current.appSessionAvailable, isFalse);
+  });
 }
 
 final class _Secure implements CredentialStore {
   String? value;
   bool failWrite = false;
   int writes = 0;
+  int deletes = 0;
   Completer<void>? gate;
   final started = Completer<void>();
   @override
@@ -562,6 +619,7 @@ final class _Secure implements CredentialStore {
 
   @override
   Future<void> delete() async {
+    deletes++;
     value = null;
   }
 }
@@ -573,6 +631,9 @@ final class _Transport implements ApiTransport, ApiFormTransport {
   final paths = <String>[];
   int navMid = 42, tokenMid = 42;
   bool includeCookies = true;
+  bool navSignedIn = true;
+  final navStarted = Completer<void>();
+  Completer<void>? navGate;
   bool passwordCaptcha = false, smsCaptcha = false;
   bool passwordVerification = false;
   String? preCaptchaType;
@@ -596,6 +657,9 @@ final class _Transport implements ApiTransport, ApiFormTransport {
     ApiCancellation? cancellation,
   }) async {
     paths.add(uri.path);
+    if (uri.path == '/x/passport-login/oauth2/info') {
+      return response({'mid': 42, 'refresh': false});
+    }
     if (uri.path == '/x/passport-login/web/key') {
       final key = ASN1Sequence(
         elements: [
@@ -635,7 +699,13 @@ final class _Transport implements ApiTransport, ApiFormTransport {
     }
     expect(uri.host, 'api.bilibili.com');
     expect(headers['Cookie'], contains('SESSDATA=fixture'));
-    return response({'isLogin': true, 'mid': navMid, 'uname': 'fixture'});
+    if (!navStarted.isCompleted) navStarted.complete();
+    await navGate?.future;
+    return response({
+      'isLogin': navSignedIn,
+      'mid': navMid,
+      'uname': 'fixture',
+    });
   }
 
   @override

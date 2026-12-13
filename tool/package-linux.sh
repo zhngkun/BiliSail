@@ -43,7 +43,8 @@ cp "$work/tools/gtk-LICENSE.txt" "$work/tools/linuxdeploy-plugin-gtk.sh" "$gtk_n
 
 export APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 DEPLOY_GTK_VERSION=3
 export LD_LIBRARY_PATH="$bundle/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Native Assets supplies libmpv and its immutable archive catalog.
+# Verify the built library before linuxdeploy rewrites ELF paths in the AppDir.
+(cd "$bundle/lib"; sha256sum --check ../data/licenses/mpv/linux/build.sha256)
 mpv="$bundle/lib/libmpv.so.2"
 [[ -f "$mpv" && -f "$bundle/data/licenses/mpv/native_bundles.json" ]] || {
   echo 'Missing native libmpv or bundle catalog' >&2; exit 1;
@@ -88,6 +89,7 @@ PY
 # Retain distro license texts and exact source/binary versions for every bundled
 # distro library (the Flutter/mux licenses are supplied separately).
 run_stage 'Validate AppDir dependencies and notices' python3 "$repo/tool/linux-package-validation.py" "$work/AppDir" "$version"
+run_stage 'Build and validate DEB' bash "$repo/tool/linux-deb.sh" "$work/AppDir" "$version" "$output"
 export LDAI_OUTPUT="$output/BiliSail-$version-linux-x64.AppImage"
 export LDAI_VERSION="$version"
 # Reuse the type-2 runtime in our hash-verified linuxdeploy image. Otherwise
@@ -120,7 +122,7 @@ Path(sys.argv[2]).write_text(json.dumps({
     "runtime": manifest["runtime"], "runtimeVersion": manifest["runtime-version"],
     "applicationId": manifest["app-id"], "hostBaseline": "Ubuntu 24.04 x64",
     "displayBackend": "Wayland (preferred), X11 fallback",
-    "dependencyValidation": "AppDir and installed Flatpak Runtime ldd",
+    "dependencyValidation": "AppDir, extracted DEB and installed Flatpak Runtime ldd",
     "linuxdeployVersion": "1-alpha-20251107-1",
 }, indent=2) + "\n")
 PY

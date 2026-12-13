@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/presentation/workspace_activity.dart';
+import '../../core/presentation/television_grid_focus.dart';
+import '../../core/presentation/television_scope.dart';
 import 'scroll_floating_actions.dart';
 import 'scroll_collapsing_header.dart';
 
@@ -20,6 +22,18 @@ final class PagedScrollViewport extends StatefulWidget {
     this.refreshTooltip = '刷新列表',
     this.keepScrollOffset = true,
   });
+
+  /// Join a scroll-triggered request instead of issuing a second page read.
+  static Future<void>? requestMore(BuildContext context) {
+    final state = context.findAncestorStateOfType<_PagedScrollViewportState>();
+    if (state == null ||
+        !state._active ||
+        !WorkspaceActivity.isActive(context)) {
+      return null;
+    }
+    state._checkForMore(force: true);
+    return state._loading;
+  }
 
   final bool active;
   final bool canLoadMore;
@@ -40,10 +54,12 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
   late final _scrollController = HeaderScrollController(
     keepScrollOffset: widget.keepScrollOffset,
   );
+  TelevisionGridController? _television;
   bool _active = false;
   bool _checkScheduled = false;
   bool _forceCheck = false;
-  bool _requestPending = false;
+  Future<void>? _loading;
+  bool get _requestPending => _loading != null;
   final _showTop = ValueNotifier(false);
   (Object, double, double)? _lastRequestLayout;
 
@@ -68,14 +84,21 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
     }
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncActivity();
-  }
-
-  void _syncActivity() {
+  void _syncActivity(TelevisionGridController? toolbar) {
     final active = widget.active && WorkspaceActivity.isVisible(context);
+    final tv =
+        toolbar != null &&
+            widget.active &&
+            WorkspaceActivity.isActive(context) &&
+            TickerMode.valuesOf(context).enabled &&
+            ModalRoute.isCurrentOf(context) != false
+        ? toolbar
+        : null;
+    if (_television != tv) {
+      _television?.detachViewport(_scrollController);
+      _television = tv;
+      tv?.attachViewport(_scrollController, _refresh);
+    }
     _scrollController.configure(
       context,
       active: widget.active && WorkspaceActivity.isActive(context),
@@ -129,15 +152,14 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
     // should attempt another page once that request has completed.
     if (!force && layout == _lastRequestLayout) return;
     _lastRequestLayout = layout;
-    _requestPending = true;
-    unawaited(_loadMore());
+    _loading = _loadMore();
   }
 
   Future<void> _loadMore() async {
     try {
       await widget.onLoadMore();
     } finally {
-      _requestPending = false;
+      _loading = null;
     }
   }
 
@@ -196,7 +218,12 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
 
   @override
   Widget build(BuildContext context) {
-    _syncActivity();
+    // A retained list detaches from the TV toolbar while hidden. It must
+    // not create a second set of focusable actions when that happens.
+    final toolbar = widget.onRefresh != null && TelevisionScope.active(context)
+        ? TelevisionGridScope.maybeOf(context)?.controller
+        : null;
+    _syncActivity(toolbar);
     return Stack(
       children: [
         TickerMode(
@@ -209,7 +236,7 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
             ),
           ),
         ),
-        if (widget.onRefresh != null)
+        if (widget.onRefresh != null && toolbar == null)
           Positioned(
             right: 20,
             bottom: 20,
@@ -228,6 +255,7 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
 
   @override
   void dispose() {
+    _television?.detachViewport(_scrollController);
     _scrollController
       ..removeListener(_updateTopVisibility)
       ..dispose();

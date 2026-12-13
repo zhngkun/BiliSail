@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/external_links.dart';
+import '../../../core/presentation/television_scope.dart';
 import '../../../core/presentation/workspace_activity.dart';
 import '../../../core/presentation/page_back_scope.dart';
 import '../../../domain/request_cancellation.dart';
@@ -15,10 +16,10 @@ import '../../../domain/user.dart';
 import '../../../domain/video.dart';
 import '../../../shared/ui/app_notice.dart';
 import '../../../shared/ui/app_dialog.dart';
+import '../../../shared/ui/page_toolbar.dart';
 import '../../../shared/ui/playback_navigation.dart';
 import '../../../shared/ui/image_viewer.dart';
 import '../../live/domain/live_room.dart';
-import '../../dynamic/domain/dynamic_link.dart';
 import '../../../shared/ui/paged_scroll_viewport.dart';
 import '../../../shared/ui/favorite_content_toolbar.dart';
 import '../../../domain/favorite_content_filter.dart';
@@ -52,9 +53,6 @@ class ProfileScreen extends ConsumerStatefulWidget {
     this.onOpenPlaylist,
     this.onOpenLiveRoom,
     this.onOpenSeason,
-    this.onOpenEpisode,
-    this.onOpenTopic,
-    this.onSearchQuery,
     this.onMessage,
     this.onLogin,
     this.isSelf = false,
@@ -66,9 +64,6 @@ class ProfileScreen extends ConsumerStatefulWidget {
   final void Function(VideoSummary, String queueId)? onOpenPlaylist;
   final void Function(RoomId)? onOpenLiveRoom;
   final ValueChanged<String>? onOpenSeason;
-  final ValueChanged<String>? onOpenEpisode;
-  final ValueChanged<String>? onOpenTopic;
-  final ValueChanged<String>? onSearchQuery;
   final ValueChanged<UserProfile>? onMessage;
   final VoidCallback? onLogin;
   final bool isSelf;
@@ -151,9 +146,16 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(blocked ? '加入黑名单' : '移出黑名单'),
-        content: Text(blocked ? '确定将该用户加入黑名单？' : '确定将该用户移出黑名单？'),
+        content: Text(
+          TelevisionScope.active(context)
+              ? '确定将 UID ${id.value} ${blocked ? '加入' : '移出'}黑名单？'
+              : blocked
+              ? '确定将该用户加入黑名单？'
+              : '确定将该用户移出黑名单？',
+        ),
         actions: [
           TextButton(
+            autofocus: TelevisionScope.active(context),
             onPressed: () => Navigator.pop(context, false),
             child: const Text('取消'),
           ),
@@ -213,7 +215,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final navigation = PlaybackNavigation.maybeOf(context);
+    final navigation = PageToolbarLeading.hasHeaderBackOf(context)
+        ? null
+        : PlaybackNavigation.maybeOf(context);
     final actionsProvider = profileActionsControllerProvider(widget.id);
     final (
       generation,
@@ -299,6 +303,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           child: ScrollHeaderLayout(
             key: ValueKey(session),
             enabled: true,
+            remoteTab: TelevisionScope.active(context) ? section : null,
             header: KeyedSubtree(
               key: const ValueKey('profile-collapsing-header'),
               child: Padding(
@@ -448,6 +453,13 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               value: section,
               onChanged: controller.select,
               viewKey: const ValueKey('profile-section-swipe'),
+              pageConfiguration: (
+                widget.id,
+                widget.onOpenVideo,
+                widget.onOpenUser,
+                widget.onOpenPlaylist,
+                widget.onOpenSeason,
+              ),
               pageBuilder: (context, section, active) => _ProfileSectionPage(
                 id: widget.id,
                 section: section,
@@ -455,11 +467,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                 onOpenVideo: widget.onOpenVideo,
                 onOpenUser: widget.onOpenUser,
                 onOpenPlaylist: widget.onOpenPlaylist,
-                onOpenLiveRoom: widget.onOpenLiveRoom,
                 onOpenSeason: widget.onOpenSeason,
-                onOpenEpisode: widget.onOpenEpisode,
-                onOpenTopic: widget.onOpenTopic,
-                onSearchQuery: widget.onSearchQuery,
               ),
             ),
           ),
@@ -479,11 +487,7 @@ class _ProfileSectionPage extends ConsumerStatefulWidget {
     this.onOpenVideo,
     this.onOpenUser,
     this.onOpenPlaylist,
-    this.onOpenLiveRoom,
     this.onOpenSeason,
-    this.onOpenEpisode,
-    this.onOpenTopic,
-    this.onSearchQuery,
   });
 
   final UserId id;
@@ -492,11 +496,7 @@ class _ProfileSectionPage extends ConsumerStatefulWidget {
   final ValueChanged<VideoSummary>? onOpenVideo;
   final ValueChanged<UserId>? onOpenUser;
   final void Function(VideoSummary, String queueId)? onOpenPlaylist;
-  final ValueChanged<RoomId>? onOpenLiveRoom;
   final ValueChanged<String>? onOpenSeason;
-  final ValueChanged<String>? onOpenEpisode;
-  final ValueChanged<String>? onOpenTopic;
-  final ValueChanged<String>? onSearchQuery;
 
   @override
   ConsumerState<_ProfileSectionPage> createState() =>
@@ -557,54 +557,7 @@ class _ProfileSectionPageState extends ConsumerState<_ProfileSectionPage> {
     widget.onOpenPlaylist?.call(queue.items[index].video, queue.id);
   }
 
-  Future<void> _openLink(Uri uri) async {
-    if (context.openArticleOrCourseLink(uri)) return;
-    final query = dynamicSearchQuery(uri);
-    if (query != null && widget.onSearchQuery != null) {
-      widget.onSearchQuery!(query);
-      return;
-    }
-    final topic = dynamicTopicId(uri);
-    if (topic != null && widget.onOpenTopic != null) {
-      widget.onOpenTopic!(topic);
-      return;
-    }
-    final video = dynamicVideo(uri);
-    if (video != null && widget.onOpenVideo != null) {
-      widget.onOpenVideo!(
-        VideoSummary(
-          id: video,
-          title: '',
-          coverUrl: '',
-          author: '',
-          duration: Duration.zero,
-        ),
-      );
-      return;
-    }
-    final pgc = dynamicPgcRoute(uri);
-    if (pgc != null) {
-      final episode = pgc.startsWith('/pgc/episode/');
-      final callback = episode ? widget.onOpenEpisode : widget.onOpenSeason;
-      if (callback != null) {
-        callback(pgc.split('/').last);
-        return;
-      }
-    }
-    final room = dynamicLiveRoom(uri);
-    if (room != null && widget.onOpenLiveRoom != null) {
-      widget.onOpenLiveRoom!(room);
-      return;
-    }
-    if (WorkspaceLinkScope.openingInBackground) return;
-    var opened = false;
-    try {
-      opened = await ref.read(webLinkOpenerProvider)(uri);
-    } on PlatformException {
-      opened = false;
-    }
-    if (mounted && !opened) showAppNotice(context, '无法打开链接，请稍后重试');
-  }
+  Future<void> _openLink(Uri uri) => context.openBilibiliLink(uri);
 
   Future<void> _playAll() async {
     final queue = await ref

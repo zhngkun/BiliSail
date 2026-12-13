@@ -12,16 +12,144 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   late AppDatabase database;
   late SqliteSettingsRepository repository;
+
+  test('TV defaults preserve existing Android choices on upgrade', () async {
+    final old = jsonEncode({
+      'schemaVersion': 75,
+      'navigationMode': 'multipleTabs',
+      'playbackTabLimit': 0,
+      'defaultPlaybackRate': 1.5,
+      'font': 'harmonyOsSans',
+      'shortcuts': {'enabled': false},
+      'danmakuEnabled': false,
+      'preferredQuality': 120,
+    });
+    final fresh = await repository.load();
+    await database.writeSetting('preferences.v1', old);
+    final upgraded = await repository.load();
+    for (final settings in [AppSettings(), fresh, upgraded]) {
+      expect(settings.androidInterfaceMode, AndroidInterfaceMode.automatic);
+      expect(settings.tvResourceMode, TvResourceMode.automatic);
+      expect(settings.tvSafeInsetPercent, 4);
+    }
+    expect(await database.readSetting('preferences.v1'), old);
+    await repository.save(upgraded);
+    final restored = await SqliteSettingsRepository(database).load();
+    expect(restored.navigationMode, WorkspaceNavigationMode.multipleTabs);
+    expect(restored.playbackTabLimit, 0);
+    expect(restored.defaultPlaybackRate, 1.5);
+    expect(restored.font, AppFontPreference.harmonyOsSans);
+    expect(restored.shortcuts.enabled, isFalse);
+    expect(restored.danmakuEnabled, isFalse);
+    expect(restored.preferredQuality, 120);
+    expect(database.schemaVersion, 4);
+  });
+
+  test('TV preferences persist independently of the current device', () async {
+    for (final mode in AndroidInterfaceMode.values) {
+      for (final resources in TvResourceMode.values) {
+        for (final inset in [0, 7, 10]) {
+          final settings = AppSettings.defaults(
+            androidInterfaceMode: mode,
+            tvResourceMode: resources,
+            tvSafeInsetPercent: inset,
+          );
+          await repository.save(settings.copyWith(cacheImages: false));
+          final saved = jsonDecode(
+            (await database.readSetting('preferences.v1'))!,
+          ) as Map<String, Object?>;
+          expect(saved['schemaVersion'], 77);
+          expect(saved['androidInterfaceMode'], mode.name);
+          expect(saved['tvResourceMode'], resources.name);
+          expect(saved['tvSafeInsetPercent'], inset);
+          final restored = await SqliteSettingsRepository(database).load();
+          expect(restored.androidInterfaceMode, mode);
+          expect(restored.tvResourceMode, resources);
+          expect(restored.tvSafeInsetPercent, inset);
+        }
+      }
+    }
+  });
+
+  test('invalid TV preferences only reset the affected field', () async {
+    Future<AppSettings> read(String key, Object? value) async {
+      final snapshot = <String, Object?>{
+        'androidInterfaceMode': 'television',
+        'tvResourceMode': 'economy',
+        'tvSafeInsetPercent': 8,
+      };
+      snapshot[key] = value;
+      await database.writeSetting('preferences.v1', jsonEncode(snapshot));
+      return repository.load();
+    }
+
+    for (final invalid in [null, true, 'unknown', 1, <String>[]]) {
+      final layout = await read('androidInterfaceMode', invalid);
+      expect(layout.androidInterfaceMode, AndroidInterfaceMode.automatic);
+      expect(layout.tvResourceMode, TvResourceMode.economy);
+      expect(layout.tvSafeInsetPercent, 8);
+      final resources = await read('tvResourceMode', invalid);
+      expect(resources.androidInterfaceMode, AndroidInterfaceMode.television);
+      expect(resources.tvResourceMode, TvResourceMode.automatic);
+      expect(resources.tvSafeInsetPercent, 8);
+    }
+    for (final invalid in [null, true, '5', 1.0, 2.5, -1, 11]) {
+      final settings = await read('tvSafeInsetPercent', invalid);
+      expect(settings.androidInterfaceMode, AndroidInterfaceMode.television);
+      expect(settings.tvResourceMode, TvResourceMode.economy);
+      expect(settings.tvSafeInsetPercent, 4);
+    }
+  });
+
   test(
-    'Android audio selections restore, persist and default independently',
+    'playback progress reporting defaults and persists each interface',
+    () async {
+      expect(
+        (await repository.load()).playbackProgressReporting,
+        PlaybackProgressReporting.automatic,
+      );
+      for (final value in [null, 1, 'unknown']) {
+        await database.writeSetting(
+          'preferences.v1',
+          jsonEncode({
+            'schemaVersion': 72,
+            'playbackProgressReporting': ?value,
+          }),
+        );
+        expect(
+          (await repository.load()).playbackProgressReporting,
+          PlaybackProgressReporting.automatic,
+        );
+      }
+      for (final option in PlaybackProgressReporting.values) {
+        await repository.save(
+          (await repository.load()).copyWith(playbackProgressReporting: option),
+        );
+        final restored = await SqliteSettingsRepository(database).load();
+        expect(restored.playbackProgressReporting, option);
+        expect(
+          restored
+              .copyWith(resumePlayback: false)
+              .normalized()
+              .playbackProgressReporting,
+          option,
+        );
+      }
+    },
+  );
+  test(
+    'the Android audio driver and shared mode round-trip for every selection',
     () async {
       expect(
         (await repository.load()).androidAudioOutput,
         defaultAndroidAudioOutput,
       );
       for (final driver in AndroidAudioDriver.values) {
-        for (final mode in OpenSlPerformanceMode.values) {
-          final selection = (driver: driver, mode: mode);
+        for (final mode in AndroidAudioPerformanceMode.values) {
+          final selection = defaultAndroidAudioOutput.copyWith(
+            driver: driver,
+            mode: mode,
+          );
           await repository.save(
             (await repository.load()).copyWith(androidAudioOutput: selection),
           );
@@ -33,22 +161,76 @@ void main() {
           );
         }
       }
-      await database.writeSetting(
-        'preferences.v1',
-        '{"schemaVersion":60,"androidAudioDriver":false,"openSlPerformanceMode":"none"}',
+    },
+  );
+
+  test(
+    'legacy Android audio modes migrate using the selected driver',
+    () async {
+      const legacy = {
+        'aaudioPerformanceMode': 'powerSaving',
+        'openSlPerformanceMode': 'latencyEffects',
+        'audioTrackPerformanceMode': 'none',
+      };
+      Future<AndroidAudioOutput> load(Map<String, Object?> fields) async {
+        await database.writeSetting('preferences.v1', jsonEncode(fields));
+        return (await repository.load()).androidAudioOutput;
+      }
+
+      for (final driver in AndroidAudioDriver.values) {
+        final output = await load({
+          ...legacy,
+          'androidAudioDriver': driver.name,
+        });
+        final expected = switch (driver) {
+          AndroidAudioDriver.aaudio ||
+          AndroidAudioDriver.auto => AndroidAudioPerformanceMode.powerSaving,
+          AndroidAudioDriver.opensles => AndroidAudioPerformanceMode.lowLatency,
+          AndroidAudioDriver.audiotrack => AndroidAudioPerformanceMode.none,
+        };
+        expect(output, (driver: driver, mode: expected));
+      }
+      for (final entry in {
+        'none': AndroidAudioPerformanceMode.none,
+        'latency': AndroidAudioPerformanceMode.lowLatency,
+        'latencyEffects': AndroidAudioPerformanceMode.lowLatency,
+        'powerSaving': AndroidAudioPerformanceMode.powerSaving,
+      }.entries) {
+        final output = await load({'openSlPerformanceMode': entry.key});
+        expect(output, defaultAndroidAudioOutput.copyWith(mode: entry.value));
+      }
+      expect(
+        (await load({
+          ...legacy,
+          'aaudioPerformanceMode': false,
+          'openSlPerformanceMode': 'unknown',
+          'audioTrackPerformanceMode': 'lowLatency',
+        })).mode,
+        AndroidAudioPerformanceMode.lowLatency,
       );
-      expect((await repository.load()).androidAudioOutput, (
-        driver: AndroidAudioDriver.auto,
-        mode: OpenSlPerformanceMode.none,
-      ));
-      await database.writeSetting(
-        'preferences.v1',
-        '{"androidAudioDriver":"audiotrack","openSlPerformanceMode":"future"}',
+      expect(
+        await load({
+          'androidAudioDriver': false,
+          'openSlPerformanceMode': false,
+        }),
+        defaultAndroidAudioOutput,
       );
-      expect((await repository.load()).androidAudioOutput, (
-        driver: AndroidAudioDriver.audiotrack,
-        mode: OpenSlPerformanceMode.latency,
-      ));
+      for (final value in ['none', 'invalid']) {
+        expect(
+          await load({...legacy, 'androidAudioPerformanceMode': value}),
+          defaultAndroidAudioOutput,
+        );
+      }
+
+      await load(legacy);
+      await repository.save(await repository.load());
+      final snapshot = jsonDecode(
+        (await database.readSetting('preferences.v1'))!,
+      ) as Map<String, Object?>;
+      expect(snapshot['androidAudioPerformanceMode'], 'powerSaving');
+      for (final key in legacy.keys) {
+        expect(snapshot.containsKey(key), isFalse);
+      }
     },
   );
 
@@ -171,7 +353,7 @@ void main() {
         final snapshot = jsonDecode(
           (await database.readSetting('preferences.v1'))!,
         ) as Map<String, Object?>;
-        expect(snapshot['schemaVersion'], 65);
+        expect(snapshot['schemaVersion'], 77);
         expect(snapshot['wheelScrollAnimation'], mode.name);
       }
       expect(database.schemaVersion, 4);
@@ -719,6 +901,35 @@ void main() {
       }
     },
   );
+  test('swipe volume defaults to system and preserves saved targets', () async {
+    expect(
+      (await repository.load()).swipeVolumeTarget,
+      SwipeVolumeTarget.system,
+    );
+    for (final fields in <Map<String, Object?>>[
+      {},
+      {'swipeVolumeTarget': 'unknown'},
+      {'swipeVolumeTarget': true},
+    ]) {
+      await database.writeSetting(
+        'preferences.v1',
+        jsonEncode({'schemaVersion': 70, 'defaultVolume': 25, ...fields}),
+      );
+      final loaded = await repository.load();
+      expect(loaded.swipeVolumeTarget, SwipeVolumeTarget.system);
+      expect(loaded.defaultVolume, 25);
+    }
+
+    for (final target in SwipeVolumeTarget.values.reversed) {
+      final settings = (await repository.load()).copyWith(
+        swipeVolumeTarget: target,
+      );
+      await repository.save(settings);
+      final restarted = await SqliteSettingsRepository(database).load();
+      expect(restarted.swipeVolumeTarget, target);
+      expect(restarted.defaultVolume, 25);
+    }
+  });
   for (final platform in TargetPlatform.values) {
     test('hover playback migrates and persists choices on $platform', () async {
       final platformDefault = videoCardHoverPlaybackForPlatform(platform);
@@ -818,6 +1029,44 @@ void main() {
         fallback.sponsorBlockCategories,
         AppSettings.supportedSponsorCategories,
       );
+    },
+  );
+  test(
+    'sponsor server URL falls back for old and invalid snapshots and reloads',
+    () async {
+      expect((await repository.load()).sponsorBlockServerUrl, isEmpty);
+      for (final invalid in [
+        null,
+        7,
+        'example.com',
+        'ftp://example.com',
+        'https://',
+        'https://user@example.com',
+        'https://example.com:99999',
+        'https://example.com?key=value',
+        'https://example.com#fragment',
+      ]) {
+        await database.writeSetting(
+          'preferences.v1',
+          jsonEncode({
+            'schemaVersion': 73,
+            'theme': 'dark',
+            'sponsorBlockServerUrl': ?invalid,
+          }),
+        );
+        final loaded = await repository.load();
+        expect(loaded.sponsorBlockServerUrl, isEmpty, reason: '$invalid');
+        expect(loaded.theme, AppThemePreference.dark);
+      }
+      final settings = await repository.load();
+      await repository.save(
+        settings.copyWith(
+          sponsorBlockServerUrl: '  http://localhost:8000/sponsor/  ',
+        ),
+      );
+      final reloaded = await SqliteSettingsRepository(database).load();
+      expect(reloaded.sponsorBlockServerUrl, 'http://localhost:8000/sponsor');
+      expect(reloaded.theme, AppThemePreference.dark);
     },
   );
   test(
@@ -1141,10 +1390,10 @@ void main() {
       expect(database.schemaVersion, 4);
     },
   );
-  test('empty settings use the injected platform default', () async {
+  test('empty settings default to single page', () async {
     expect(
       (await repository.load()).navigationMode,
-      WorkspaceNavigationMode.dualTabs,
+      WorkspaceNavigationMode.singlePage,
     );
     for (final mode in WorkspaceNavigationMode.values) {
       final settings = await SqliteSettingsRepository(
@@ -1243,7 +1492,7 @@ void main() {
       );
       final settings = await repository.load();
       expect(settings.theme, AppThemePreference.dark);
-      expect(settings.navigationMode, WorkspaceNavigationMode.dualTabs);
+      expect(settings.navigationMode, WorkspaceNavigationMode.singlePage);
       expect(settings.font, AppFontPreference.douyinSans);
       expect(settings.cacheImages, isTrue);
       expect(settings.danmakuEnabled, isFalse);
@@ -1273,7 +1522,7 @@ void main() {
       expect(database.schemaVersion, 4);
     },
   );
-  test('navigation modes survive reload and unknown values use the injected default', () async {
+  test('saved modes survive and unknown modes use single page', () async {
     for (final mode in WorkspaceNavigationMode.values) {
       await repository.save(
         AppSettings(navigationMode: mode, theme: AppThemePreference.dark),
@@ -1287,8 +1536,33 @@ void main() {
       jsonEncode({'navigationMode': 'unknown', 'theme': 'dark'}),
     );
     final reloaded = await repository.load();
-    expect(reloaded.navigationMode, WorkspaceNavigationMode.dualTabs);
+    expect(reloaded.navigationMode, WorkspaceNavigationMode.singlePage);
     expect(reloaded.theme, AppThemePreference.dark);
+  });
+  test('playback tab limit defaults old or invalid values and survives mode changes', () async {
+    for (final value in [null, '8', 2.5, 0, -1, 65, 1, 24, 64]) {
+      await database.writeSetting(
+        'preferences.v1',
+        jsonEncode({
+          'schemaVersion': 74,
+          'playbackTabLimit': ?value,
+          'allowConcurrentPlayback': true,
+        }),
+      );
+      final loaded = await repository.load();
+      final expected = value is int && value >= 0 && value <= 64 ? value : 16;
+      expect(loaded.playbackTabLimit, expected);
+      expect(loaded.allowConcurrentPlayback, isTrue);
+      await repository.save(
+        loaded.copyWith(navigationMode: WorkspaceNavigationMode.multipleTabs),
+      );
+      expect((await repository.load()).playbackTabLimit, expected);
+      final snapshot = jsonDecode(
+        (await database.readSetting('preferences.v1'))!,
+      );
+      expect(snapshot['schemaVersion'], 77);
+      expect(snapshot['playbackTabLimit'], expected);
+    }
   });
   test('concurrent playback migrates with compatible defaults and retains its preference', () async {
     expect((await repository.load()).allowConcurrentPlayback, isFalse);
@@ -1344,7 +1618,7 @@ void main() {
       expect(migrated.systemFontFamily, 'Microsoft YaHei');
       expect(jsonDecode((await database.readSetting('preferences.v1'))!), {
         ...legacy,
-        'schemaVersion': 65,
+        'schemaVersion': 77,
         'font': 'douyinSans',
       });
 
@@ -1481,6 +1755,122 @@ void main() {
     expect(loaded.danmakuFontFamily, isNull);
     expect(loaded.theme, AppThemePreference.dark);
   });
+  test('subtitle font choices persist independently of other fonts', () async {
+    final settings = AppSettings(
+      font: AppFontPreference.installed,
+      systemFontFamily: 'Microsoft YaHei',
+      danmakuFont: DanmakuFontPreference.installed,
+      danmakuSystemFontFamily: 'Arial',
+    );
+    for (final (font, family) in [
+      (SubtitleFontPreference.interface, null),
+      (SubtitleFontPreference.system, null),
+      (SubtitleFontPreference.harmonyOsSans, 'HarmonyOS Sans'),
+      (SubtitleFontPreference.douyinSans, 'Douyin Sans'),
+      (SubtitleFontPreference.installed, 'Segoe UI'),
+    ]) {
+      await repository.save(
+        settings.copyWith(
+          subtitleFont: font,
+          subtitleSystemFontFamily: ' Segoe UI ',
+        ),
+      );
+      final loaded = await SqliteSettingsRepository(database).load();
+      expect(loaded.subtitleFont, font);
+      expect(loaded.subtitleFontFamily, family);
+      expect(loaded.subtitleSystemFontFamily, 'Segoe UI');
+      expect(loaded.fontFamily, 'Microsoft YaHei');
+      expect(loaded.danmakuFontFamily, 'Arial');
+    }
+  });
+  test(
+    'missing and malformed subtitle font settings follow the interface',
+    () async {
+      expect(
+        (await repository.load()).subtitleFont,
+        SubtitleFontPreference.interface,
+      );
+      for (final fields in <Map<String, Object?>>[
+        {},
+        {'subtitleFont': 'future'},
+        {'subtitleFont': false},
+        {'subtitleFont': 'installed'},
+        {'subtitleFont': 'installed', 'subtitleSystemFontFamily': 123},
+        {
+          'subtitleFont': 'installed',
+          'subtitleSystemFontFamily': 'bad\u0000name',
+        },
+      ]) {
+        final snapshot = jsonEncode({
+          'schemaVersion': 65,
+          'font': 'harmonyOsSans',
+          'subtitleFontScale': 1.25,
+          ...fields,
+        });
+        await database.writeSetting('preferences.v1', snapshot);
+        final loaded = await repository.load();
+        expect(loaded.subtitleFont, SubtitleFontPreference.interface);
+        expect(loaded.font, AppFontPreference.harmonyOsSans);
+        expect(loaded.subtitleFontScale, 1.25);
+        expect(await database.readSetting('preferences.v1'), snapshot);
+      }
+    },
+  );
+  test('featured autoplay defaults on and persists independently', () async {
+    expect((await repository.load()).featuredAutoPlay, isTrue);
+    for (final fields in <Map<String, Object?>>[
+      {},
+      {'featuredAutoPlay': 'invalid'},
+    ]) {
+      await database.writeSetting(
+        'preferences.v1',
+        jsonEncode({'schemaVersion': 67, 'autoPlay': false, ...fields}),
+      );
+      final legacy = await repository.load();
+      expect(legacy.autoPlay, isFalse);
+      expect(legacy.featuredAutoPlay, isTrue);
+
+      await repository.save(legacy.copyWith(featuredAutoPlay: false));
+      final restarted = SqliteSettingsRepository(database);
+      final saved = await restarted.load();
+      expect(saved.autoPlay, isFalse);
+      expect(saved.featuredAutoPlay, isFalse);
+
+      await restarted.save(saved.copyWith(autoPlay: true));
+      final regularOnly = await repository.load();
+      expect(regularOnly.autoPlay, isTrue);
+      expect(regularOnly.featuredAutoPlay, isFalse);
+    }
+  });
+
+  test('featured overlay opacity defaults and stays within 0–100', () async {
+    for (final (fields, expected) in <(Map<String, Object?>, double)>[
+      ({}, 54),
+      ({'featuredOverlayBackgroundOpacity': '25'}, 54),
+      ({'featuredOverlayBackgroundOpacity': -1}, 0),
+      ({'featuredOverlayBackgroundOpacity': 101}, 100),
+    ]) {
+      await database.writeSetting(
+        'preferences.v1',
+        jsonEncode({'schemaVersion': 66, ...fields}),
+      );
+      expect(
+        (await repository.load()).featuredOverlayBackgroundOpacity,
+        expected,
+      );
+    }
+    for (final opacity in [0.0, 35.0, 100.0]) {
+      await repository.save(
+        AppSettings(featuredOverlayBackgroundOpacity: opacity),
+      );
+      final restarted = SqliteSettingsRepository(database);
+      expect(
+        (await restarted.load()).featuredOverlayBackgroundOpacity,
+        opacity,
+      );
+    }
+  });
+
   test('all configurable fields survive a repository reload', () async {
     final settings = AppSettings(
       shortcuts: const ShortcutSettings.defaults()

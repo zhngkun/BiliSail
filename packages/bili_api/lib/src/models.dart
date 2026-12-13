@@ -114,6 +114,7 @@ final class ApiVideoSummary {
     this.recommendationFeedback,
     this.featuredTrackId,
     this.previewCid,
+    this.partCount,
     this.access = const ApiVideoAccess(),
   });
   final String bvid;
@@ -134,7 +135,16 @@ final class ApiVideoSummary {
   final ApiRecommendationFeedback? recommendationFeedback;
   final String? featuredTrackId;
   final String? previewCid;
+  final int? partCount;
   final ApiVideoAccess access;
+}
+
+enum ApiRecommendationFeedbackReason {
+  content('1'),
+  uploader('4');
+
+  const ApiRecommendationFeedbackReason(this.id);
+  final String id;
 }
 
 final class ApiRecommendationFeedback {
@@ -143,8 +153,10 @@ final class ApiRecommendationFeedback {
     required this.goto,
     required this.trackId,
     required this.ownerMid,
+    this.reason = ApiRecommendationFeedbackReason.content,
   });
   final String aid, goto, trackId, ownerMid;
+  final ApiRecommendationFeedbackReason reason;
 }
 
 final class ApiVideoPage {
@@ -267,10 +279,16 @@ final class ApiVideoCollectionEntry {
     required this.title,
     this.pages = const [],
     this.duration,
+    this.aid,
+    this.coverUrl,
+    this.ownerName,
+    this.description,
   });
   final String bvid;
   final String title;
   final Duration? duration;
+  final String? aid, ownerName, description;
+  final Uri? coverUrl;
 
   /// Empty when the collection response omits parts; load video detail lazily.
   final List<ApiVideoPage> pages;

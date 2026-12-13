@@ -1,4 +1,8 @@
 import '../../support/material_tooltip_finder.dart';
+import '../../support/television_test_host.dart';
+import '../../support/television_playback_host.dart';
+
+import 'package:bilisail/core/presentation/page_back_scope.dart';
 
 import '../../support/input_test_app.dart';
 import '../../support/playback_layout_session_fake.dart';
@@ -67,6 +71,76 @@ import 'package:bilisail/features/video/application/watch_later_queue_registry.d
 
 void main() {
   testWidgets(
+    'TV keeps the same player and disclosure state across details and Back',
+    (tester) async {
+      tester.view.physicalSize = const Size(960, 540);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final details = ValueNotifier(false);
+      final back = PageBackController();
+      addTearDown(details.dispose);
+      addTearDown(back.dispose);
+      int created = 0, disposed = 0;
+      await tester.pumpWidget(
+        televisionPlaybackHost(
+          _relatedCardApp(
+            _RelatedCardOperations(),
+            onOpen: () {},
+            playerBuilder: (_, _, _) => _TrackedPlayer(
+              onCreate: () => created++,
+              onDispose: () => disposed++,
+            ),
+          ),
+          details: details,
+          back: back,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final player = find.byType(_TrackedPlayer);
+      final retained = tester.state(player);
+      final commands = tester.widget<PlaybackPageCommands>(
+        find.byType(PlaybackPageCommands),
+      );
+      expect(commands.hasPrevious, isFalse);
+      expect(tester.getSize(player), const Size(960, 540));
+      expect(find.text('返回画面'), findsNothing);
+      details.value = true;
+      await tester.pumpAndSettle();
+      expect(tester.getSize(player).width, lessThan(960));
+      expect(Focus.of(tester.element(find.text('返回画面'))).hasFocus, isTrue);
+      await pressRemote(tester);
+      expect(details.value, isFalse);
+      details.value = true;
+      await tester.pumpAndSettle();
+      await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+      expect(Focus.of(tester.element(find.text('简介'))).hasFocus, isTrue);
+      await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+      expect(
+        Focus.of(tester.element(find.text('视频选集 · 2 P'))).hasFocus,
+        isTrue,
+      );
+      await pressRemote(tester, LogicalKeyboardKey.arrowUp);
+      expect(Focus.of(tester.element(find.text('展开').first)).hasFocus, isTrue);
+      await pressRemote(tester);
+      expect(find.text('测试简介'), findsOneWidget);
+      await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+      expect(
+        Focus.of(tester.element(find.text('视频选集 · 2 P'))).hasFocus,
+        isTrue,
+      );
+      expect(back.goBack(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('测试简介'), findsNothing);
+      expect(back.goBack(), isFalse);
+      details.value = true;
+      await tester.pumpAndSettle();
+      expect(find.text('测试简介'), findsOneWidget);
+      expect(tester.state(player), same(retained));
+      expect((created, disposed), (1, 0));
+    },
+  );
+
+  testWidgets(
     'closing a queue cancels pending EOF paging and ignores its result',
     (tester) async {
       const id = VideoId('BV1abc123456');
@@ -111,7 +185,7 @@ void main() {
                   initialCid: detail.parts.last.cid,
                   queue: queue,
                   onCloseQueue: (_) => update(() => queue = null),
-                  onOpenQueueVideo: opened.add,
+                  onOpenQueueVideo: (id, _) => opened.add(id),
                   playerBuilder: (_, _, _) => const SizedBox.expand(),
                 ),
               ),
@@ -852,7 +926,7 @@ void main() {
                   id: current,
                   queue: queue,
                   initialCid: detail.parts.last.cid,
-                  onOpenQueueVideo: opened.add,
+                  onOpenQueueVideo: (id, _) => opened.add(id),
                   playerBuilder: (context, _, _) {
                     commands = PlaybackPageCommands.maybeOf(context);
                     return _TrackedPlayer(
@@ -1222,13 +1296,14 @@ void main() {
     });
   }
 
-  testWidgets('video title and expanded description support drag copy', (
+  testWidgets('video title, BV ID, and expanded description support copying', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1100, 800);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    const id = VideoId('BV1abc123456');
     var created = 0;
     await tester.pumpWidget(
       ProviderScope(
@@ -1241,7 +1316,7 @@ void main() {
           theme: BiliTheme.light().copyWith(platform: TargetPlatform.windows),
           home: Scaffold(
             body: VideoScreen(
-              id: const VideoId('BV1abc123456'),
+              id: id,
               playerBuilder: (_, _, _) =>
                   _TrackedPlayer(onCreate: () => created++, onDispose: () {}),
             ),
@@ -1253,7 +1328,10 @@ void main() {
     expect(await selectAndCopyText(tester, find.text('测试视频')), '测试视频');
     await tester.tap(find.text('展开'));
     await tester.pumpAndSettle();
+    final bvid = find.text(id.value);
+    expect(await selectAndCopyText(tester, bvid), id.value);
     expect(await selectAndCopyText(tester, find.text('测试简介')), '测试简介');
+    expect(await selectAndCopyText(tester, bvid, touch: true), id.value);
     await tester.tap(find.text('收起'));
     await tester.pumpAndSettle();
     expect(find.text('测试简介'), findsNothing);
@@ -1467,7 +1545,7 @@ void main() {
                     queue: queue,
                     playerBuilder: (_, _, _) =>
                         const ColoredBox(color: Colors.black),
-                    onOpenQueueVideo: (_) {},
+                    onOpenQueueVideo: (_, _) {},
                   ),
                 ),
               ),
@@ -1562,7 +1640,7 @@ void main() {
               body: VideoScreen(
                 id: const VideoId('BV1abc123456'),
                 queue: queue,
-                onOpenQueueVideo: opened.add,
+                onOpenQueueVideo: (id, _) => opened.add(id),
                 playerBuilder: (_, _, _) =>
                     _TrackedPlayer(onCreate: () => created++, onDispose: () {}),
               ),
@@ -1675,7 +1753,7 @@ void main() {
                 body: VideoScreen(
                   id: const VideoId('BV1abc123456'),
                   queue: queue,
-                  onOpenQueueVideo: opened.add,
+                  onOpenQueueVideo: (id, _) => opened.add(id),
                   playerBuilder: (_, _, _) => _TrackedPlayer(
                     onCreate: () => created++,
                     onDispose: () => disposed++,
@@ -1757,8 +1835,14 @@ void main() {
           );
           if (outcome == 'uncertain') {
             await tester.tap(targetDelete);
+            await tester.pump();
+            expect(home.writes, hasLength(2));
+            expect(tester.widget<TextButton>(targetDelete).onPressed, isNull);
+            home.writes.last.complete();
             await tester.pumpAndSettle();
-            expect(home.writes, hasLength(1));
+            expect(targetRow, findsNothing);
+            expect(tester.state(find.byType(_TrackedPlayer)), same(player));
+            expect(opened, isEmpty);
           }
         } else {
           expect(find.text('已从稍后再看删除'), findsNothing);
@@ -2042,6 +2126,8 @@ void main() {
           await tester.pumpAndSettle();
           expect(container.exists(videoTagsProvider(id)), isFalse);
           final description = find.text('测试简介');
+          final bvid = find.text(id.value);
+          expect(bvid, findsNothing);
           final transition = find
               .ancestor(of: description, matching: find.byType(SizeTransition))
               .first;
@@ -2059,6 +2145,10 @@ void main() {
             reducedMotion ? expandedHeight : lessThan(expandedHeight),
           );
           expect(playerBuilds, builds);
+          expect(
+            find.descendant(of: transition, matching: bvid),
+            findsOneWidget,
+          );
           expect(find.widgetWithText(ActionChip, 'Flutter'), findsOneWidget);
 
           await tester.tap(find.text('收起'));
@@ -2096,6 +2186,7 @@ void main() {
           }
           await tester.pumpAndSettle();
           expect(description, findsNothing);
+          expect(bvid, findsNothing);
           expect(find.widgetWithText(ActionChip, 'Flutter'), findsNothing);
           expect(container.exists(videoTagsProvider(id)), isTrue);
           expect(created, 1);
@@ -3258,8 +3349,6 @@ final class _RelatedCardOperations implements VideoCardOperations {
 
   @override
   bool isAdded(VideoId id) => writtenIds.contains(id);
-  @override
-  bool isUncertain(VideoId id) => false;
 }
 
 final class _ProfilePagingRepository extends Fake implements ProfileRepository {

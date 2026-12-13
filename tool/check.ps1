@@ -57,10 +57,12 @@ try {
     & (Join-Path $PSScriptRoot 'test-build-optimization.ps1')
     & (Join-Path $PSScriptRoot 'test-windows-mux-toolchain.ps1')
     Invoke-Check node @('--test', 'tool/test-release-ci-reuse.cjs')
+    Invoke-Check python @('-m', 'unittest', 'discover', '-s', 'tool', '-p', 'test_bump_release_version.py')
     Invoke-Check node @('--test', 'tool/test-ci-trigger.cjs', 'tool/test-ci-cache-policy.cjs')
     & (Join-Path $PSScriptRoot 'test-android-version.ps1')
     & (Join-Path $PSScriptRoot 'test-android-signing.ps1')
     & (Join-Path $PSScriptRoot 'test-android-development.ps1')
+    Invoke-Check python @('-m', 'unittest', 'discover', '-s', 'tool', '-p', 'test_android_*.py')
     & (Join-Path $PSScriptRoot 'test-android-media-notification.ps1')
     & (Join-Path $PSScriptRoot 'test-windows-installers.ps1')
     & (Join-Path $PSScriptRoot 'test-windows-architecture.ps1')
@@ -74,8 +76,8 @@ try {
   # A cold Windows SDK can emit pub bootstrap output before the machine JSON.
   Invoke-Check flutter @('--version')
   $sdk = (& flutter --version --machine | ConvertFrom-Json)
-  if ($sdk.channel -cne 'main' -or $sdk.frameworkRevision -cne $flutterRevision) {
-    throw "This checkout requires Flutter main at $flutterRevision. Found $($sdk.channel) at $($sdk.frameworkRevision)."
+  if ($sdk.channel -cne 'stable' -or $sdk.frameworkRevision -cne $flutterRevision) {
+    throw "This checkout requires Flutter stable at $flutterRevision. Found $($sdk.channel) at $($sdk.frameworkRevision)."
   }
   if ($runLint) {
     & (Join-Path $PSScriptRoot 'test-android-toolchain.ps1') -FlutterSdkPath $sdk.flutterRoot

@@ -109,7 +109,9 @@ enum NativeErrorDetail {
   httpReconnectBackoff,
   avDesync,
   hardwareAdvice,
+  renderTargetNotWritable,
   decoderFailure,
+  emptyAudioQueue,
   unknown,
 }
 
@@ -139,6 +141,7 @@ final class NativeErrorSummary {
     final normalizedPrefix = switch (prefix) {
       _ when prefix.startsWith('ao/') => 'ao',
       _ when prefix.startsWith('vo/') => 'vo',
+      'libmpv_render/libplacebo' => 'vo',
       _ => prefix,
     };
     final component =
@@ -154,6 +157,7 @@ final class NativeErrorSummary {
           'stream',
           'file',
           'demux',
+          'timeline',
           'ao',
           'vo',
           'media_kit',
@@ -165,6 +169,14 @@ final class NativeErrorSummary {
     ).firstMatch(value);
     final status = match == null ? null : int.tryParse(match.group(1) ?? '');
     final detail = switch (value) {
+      _
+          when component == 'timeline' &&
+              _emptyAudioQueue.hasMatch(value.trim()) =>
+        NativeErrorDetail.emptyAudioQueue,
+      _
+          when component == 'vo' &&
+              value.startsWith('validation failed: dst->params.blit_dst') =>
+        NativeErrorDetail.renderTargetNotWritable,
       'could not open/initialize audio device -> no sound.'
           when component == 'cplayer' || prefix == 'other' =>
         NativeErrorDetail.audioDeviceUnavailable,
@@ -288,6 +300,14 @@ final class NativeErrorSummary {
   final String component;
   final NativeErrorDetail detail;
 
+  // mpv's EDL demuxer reports per-track queues when it runs out of space.
+  static final _emptyAudioQueue = RegExp(r'^audio/\d+: 0 packets, 0 bytes$');
+
+  // ffmpeg/* can be delivered to another mpv instance in this process.
+  bool get isAudioReadWarning =>
+      component == 'ad' && detail == NativeErrorDetail.decoderFailure ||
+      detail == NativeErrorDetail.emptyAudioQueue;
+
   // The first reconnect has no delay. Let lavf resume that Range itself.
   static final _httpReconnectBackoff = RegExp(
     r'^https?: will reconnect at \d+ in [1-9]\d* second\(s\), error=',
@@ -296,6 +316,10 @@ final class NativeErrorSummary {
   bool get isTransportReadError =>
       const {'ffmpeg', 'ffmpeg/demuxer', 'lavf'}.contains(component) &&
       (cause == NativeErrorCause.tls || cause == NativeErrorCause.inputOutput);
+
+  bool get isMediaAccessRejected =>
+      (httpStatus == 403 || httpStatus == 410) &&
+      const {'ffmpeg', 'ffmpeg/demuxer', 'lavf', 'stream'}.contains(component);
 
   bool get isVideoDecodeError =>
       const {'vd', 'ffmpeg/video'}.contains(component) &&
@@ -454,6 +478,8 @@ final class NativePlaybackState {
     this.cacheBytes,
     this.cacheSpeed,
     this.cacheDurationMs,
+    this.audioCacheDurationMs,
+    this.videoCacheDurationMs,
     this.audioPositionMs,
     this.nativePositionMs,
     this.avSyncMs,
@@ -465,6 +491,7 @@ final class NativePlaybackState {
   });
   final bool? coreIdle, pausedForCache, cacheReading, cacheEof;
   final int? cacheBytes, cacheSpeed, cacheDurationMs;
+  final int? audioCacheDurationMs, videoCacheDurationMs;
   final int? audioPositionMs,
       nativePositionMs,
       avSyncMs,
@@ -480,6 +507,8 @@ final class NativePlaybackState {
     'cacheBytes': ?cacheBytes,
     'cacheSpeedBytesPerSecond': ?cacheSpeed,
     'cacheDurationMs': ?cacheDurationMs,
+    'audioCacheDurationMs': ?audioCacheDurationMs,
+    'videoCacheDurationMs': ?videoCacheDurationMs,
     'audioPositionMs': ?audioPositionMs,
     'nativePositionMs': ?nativePositionMs,
     'avSyncMs': ?avSyncMs,

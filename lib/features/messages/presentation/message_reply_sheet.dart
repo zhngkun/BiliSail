@@ -9,6 +9,7 @@ import '../../comments/application/comments_controller.dart';
 import '../../comments/domain/comments_repository.dart';
 import '../application/messages_controller.dart';
 import '../domain/message_repository.dart';
+import 'message_rich_text.dart';
 
 Future<void> showMessageReply(
   BuildContext context,
@@ -86,10 +87,19 @@ class _MessageReplyDialog extends ConsumerWidget {
       final repository = ref.read(messageRepositoryProvider);
       if ((repository.accountScope, repository.sessionEpoch) != account) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (context.mounted) Navigator.of(context).pop();
+          if (!context.mounted) return;
+          final route = ModalRoute.of(context);
+          if (route != null && route.isActive) {
+            route.navigator?.removeRoute(route);
+          }
         });
       }
     });
+    void openTarget(Uri uri) {
+      Navigator.of(context).pop();
+      onOpenTarget?.call(uri);
+    }
+
     final availableHeight =
         MediaQuery.sizeOf(context).height -
         MediaQuery.viewInsetsOf(context).bottom -
@@ -129,10 +139,11 @@ class _MessageReplyDialog extends ConsumerWidget {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  entry.text,
+                child: MessageRichText(
+                  text: entry.text,
+                  emotes: entry.emotes,
                   maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  onOpenTarget: onOpenTarget == null ? null : openTarget,
                 ),
               ),
             ),
@@ -140,10 +151,7 @@ class _MessageReplyDialog extends ConsumerWidget {
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
-                  onPressed: () {
-                    Navigator.of(context).pop();
-                    onOpenTarget?.call(targetUrl);
-                  },
+                  onPressed: () => openTarget(targetUrl),
                   icon: const Icon(Icons.play_circle_outline, size: 18),
                   label: const Text('查看原视频或内容'),
                 ),

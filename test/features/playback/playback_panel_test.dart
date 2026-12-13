@@ -1,12 +1,19 @@
 import '../../support/material_tooltip_finder.dart';
 
 import '../../support/fake_video_output.dart';
+import '../../support/casting_fakes.dart';
+
+import 'package:bilisail/features/playback/application/casting_controller.dart';
+import 'package:bilisail/features/playback/domain/casting.dart';
+
 import '../../support/input_test_app.dart';
 import '../../support/detached_window_fake.dart';
 
 import 'package:bilisail/app/workspace_playback_window.dart';
 import 'package:bilisail/core/platform/detached_playback_window.dart';
 import 'package:bilisail/core/presentation/workspace_activity.dart';
+import 'package:bilisail/core/presentation/television_playback_scope.dart';
+import 'package:bilisail/core/presentation/television_scope.dart';
 import 'package:bilisail/core/presentation/input_scope.dart';
 import 'package:bilisail/core/presentation/android_system_ui.dart';
 import 'package:bilisail/core/input/input_stroke.dart';
@@ -64,6 +71,7 @@ import 'package:bilisail/features/settings/domain/settings_repository.dart';
 import 'package:bilisail/features/settings/domain/shortcut_settings.dart';
 import 'package:bilisail/features/video/application/video_controller.dart';
 import 'package:bilisail/features/video/application/video_extras_controller.dart';
+import 'package:bilisail/features/video/domain/watch_later_queue.dart';
 import 'package:bilisail/features/video/presentation/video_screen.dart';
 import 'package:bili_player/bili_player.dart';
 import 'package:flutter/foundation.dart';
@@ -74,9 +82,560 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+part 'television_playback_cases.dart';
+
 final _composerScopeProvider = Provider<String>((ref) => 'root');
 
 void main() {
+  group('TV player', _televisionPlaybackCases);
+  for (final (cloud, mode) in [
+    (false, PlaybackMode.continuous),
+    (true, PlaybackMode.continuous),
+    (true, PlaybackMode.pause),
+  ]) {
+    testWidgets(
+      'cast handoff keeps BiliSail playback mode and selection across fullscreen (cloud=$cloud, mode=$mode)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 820);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final engine = _FakeEngine();
+        final session = _session(engine);
+        final window = _FakeWindowService();
+        addTearDown(session.close);
+        final media = FakeCastMedia();
+        final devices = FakeCastDevices()
+          ..found = [castDevice('a', bilibili: cloud)];
+        final settings = AppSettings(
+          autoPlay: true,
+          playbackMode: mode,
+          continuousPlayback: true,
+        );
+        final detail = VideoDetail(
+          summary: _detail.summary,
+          description: '',
+          parts: const [
+            _part,
+            VideoPart(
+              cid: '456',
+              page: 2,
+              title: '第二集',
+              duration: Duration(minutes: 3),
+            ),
+          ],
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              playbackSessionProvider.overrideWithValue(session),
+              castMediaRepositoryProvider.overrideWithValue(media),
+              castDeviceRepositoryFactoryProvider.overrideWithValue(
+                () => devices,
+              ),
+              settingsRepositoryProvider.overrideWithValue(
+                _Settings()..value = settings,
+              ),
+              videoDetailProvider(detail.summary.id)
+                  .overrideWith((_) => detail),
+              relatedVideosProvider(detail.summary.id)
+                  .overrideWith((_) => const []),
+              videoTagsProvider(detail.summary.id)
+                  .overrideWith((_) => const []),
+            ],
+            child: InputTestApp(
+              home: Scaffold(
+                body: VideoScreen(
+                  id: detail.summary.id,
+                  playerBuilder: (_, video, part) => PlaybackPanel(
+                    detail: video,
+                    part: part,
+                    settings: settings,
+                    onToggleComments: () {},
+                    window: window,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _pumpFrames(tester);
+        await _showControls(tester);
+        await tester.tap(findMaterialTooltip('投屏'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('客厅电视 a'));
+        await tester.pumpAndSettle();
+        final remote = find.byKey(const ValueKey('casting-player-view'));
+        expect(remote, findsOneWidget);
+        expect(engine.activeSurfaces, 0);
+        expect(session.isCastingRemotely, isTrue);
+        await session.play();
+        expect(engine.currentSnapshot.desiredPlaying, isFalse);
+
+        await tester.tap(findMaterialTooltip('全屏'));
+        await _pumpFrames(tester);
+        expect(remote, findsOneWidget);
+        expect(devices.media, hasLength(1));
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await _pumpFrames(tester);
+        expect(findMaterialTooltip('全屏'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await _pumpFrames(tester);
+        expect(devices.calls.last, 'pause:a');
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await _pumpFrames(tester);
+        expect(devices.calls.last, 'play:a');
+        expect(engine.currentSnapshot.desiredPlaying, isFalse);
+        // Confirm a real receiver EOF. Continuous mode advances from the cast item.
+        final track = devices.media.single.uri;
+        devices.status = CastRemoteStatus(
+          transport: CastTransportState.playing,
+          currentUri: track,
+          matchesMedia: true,
+          position: const Duration(seconds: 179),
+          duration: const Duration(minutes: 3),
+          canSeek: true,
+        );
+        await tester.pump(const Duration(seconds: 2));
+        devices.status = CastRemoteStatus(
+          transport: cloud
+              ? CastTransportState.completed
+              : CastTransportState.stopped,
+          currentUri: cloud ? null : track,
+          matchesMedia: true,
+          position: cloud ? null : const Duration(minutes: 3),
+          duration: cloud ? null : const Duration(minutes: 3),
+          canSeek: true,
+        );
+        await tester.pump(const Duration(seconds: 2));
+        await _pumpFrames(tester);
+        final advanced = mode == PlaybackMode.continuous;
+        final history = advanced ? ['123', '456'] : ['123'];
+        expect(devices.media.map((m) => m.request.cid), history);
+        expect(
+          find.descendant(
+            of: remote,
+            matching: find.text(advanced ? '测试视频 · 第二集' : '测试视频 · 第一集'),
+          ),
+          findsOneWidget,
+        );
+        expect(session.part?.cid, '123');
+
+        await tester.tap(
+          find.descendant(of: remote, matching: find.text('选集')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(Dialog),
+            matching: find.text(advanced ? '第一集' : '第二集'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(devices.media.map((m) => m.request.cid), [
+          ...history,
+          advanced ? '123' : '456',
+        ]);
+        devices.status = CastRemoteStatus(
+          transport: CastTransportState.playing,
+          currentUri: devices.media.last.uri,
+          matchesMedia: true,
+          position: const Duration(seconds: 2),
+          duration: const Duration(seconds: 60),
+          canSeek: true,
+        );
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        await tester.tap(
+          find.descendant(of: remote, matching: find.byType(Slider)),
+        );
+        await tester.pump();
+        expect(devices.calls.last, 'seek:a:30000');
+        expect(engine.opens, 1);
+        await tester.tap(findMaterialTooltip('暂停投屏'));
+        await _pumpFrames(tester);
+        expect(devices.calls.last, 'pause:a');
+        await tester.tap(findMaterialTooltip('结束投屏'));
+        await _pumpFrames(tester);
+        expect(devices.calls.last, 'stop:a');
+        expect(remote, findsNothing);
+        expect(session.isCastingRemotely, isFalse);
+        expect(engine.currentSnapshot.desiredPlaying, isFalse);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await _pumpFrames(tester);
+      },
+    );
+  }
+
+  for (final watchLater in [false, true]) {
+    testWidgets(
+      'cloud cast keeps the final three seconds before advancing (watchLater=$watchLater)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 820);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final engine = _FakeEngine();
+        final session = _session(engine);
+        addTearDown(session.close);
+        final window = _FakeWindowService();
+        const duration = Duration(minutes: 3);
+        const next = VideoDetail(
+          summary: VideoSummary(
+            id: VideoId('BV1abc654321'),
+            title: '列表里的下一条视频',
+            coverUrl: '',
+            author: 'UP',
+            duration: duration,
+          ),
+          description: '',
+          parts: [
+            VideoPart(cid: '456', page: 1, title: '下一条', duration: duration),
+          ],
+        );
+        final queue = WatchLaterQueue(
+          id: 'cast-queue',
+          scope: 'guest',
+          sessionEpoch: 0,
+          favoriteTitle: watchLater ? null : '公开收藏夹',
+          items: [
+            WatchLaterQueueItem(video: _detail.summary),
+            WatchLaterQueueItem(video: next.summary),
+          ],
+        );
+        final localNavigation = <VideoId>[];
+        final devices = FakeCastDevices()
+          ..found = [castDevice('a', bilibili: true)];
+        final media = FakeCastMedia()..duration = duration;
+        final settings = AppSettings(
+          autoPlay: true,
+          playbackMode: PlaybackMode.continuous,
+          continuousPlayback: true,
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              playbackSessionProvider.overrideWithValue(session),
+              castMediaRepositoryProvider.overrideWithValue(media),
+              castDeviceRepositoryFactoryProvider.overrideWithValue(
+                () => devices,
+              ),
+              settingsRepositoryProvider.overrideWithValue(
+                _Settings()..value = settings,
+              ),
+              videoDetailProvider(_detail.summary.id)
+                  .overrideWith((_) => _detail),
+              videoDetailProvider(next.summary.id).overrideWith((_) => next),
+              relatedVideosProvider(_detail.summary.id).overrideWith((_) => []),
+              videoTagsProvider(_detail.summary.id).overrideWith((_) => []),
+            ],
+            child: InputTestApp(
+              home: Scaffold(
+                body: VideoScreen(
+                  id: _detail.summary.id,
+                  queue: queue,
+                  onOpenQueueVideo: (id, _) => localNavigation.add(id),
+                  onAdvanceVideo: (id, _) => localNavigation.add(id),
+                  playerBuilder: (_, video, part) => PlaybackPanel(
+                    detail: video,
+                    part: part,
+                    settings: settings,
+                    onToggleComments: () {},
+                    window: window,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _pumpFrames(tester);
+        await _showControls(tester);
+        await tester.tap(findMaterialTooltip('投屏'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('客厅电视 a'));
+        await tester.pumpAndSettle();
+        final remote = find.byKey(const ValueKey('casting-player-view'));
+        Finder remoteTitle(String title) =>
+            find.descendant(of: remote, matching: find.text(title));
+        expect(remoteTitle(_detail.summary.title), findsOneWidget);
+        final track = devices.media.single.uri;
+        for (final position in [
+          for (final second in [176, 177, 178, 179]) Duration(seconds: second),
+          const Duration(milliseconds: 179999),
+        ]) {
+          devices.status = CastRemoteStatus(
+            transport: CastTransportState.playing,
+            currentUri: track,
+            matchesMedia: true,
+            position: position,
+            duration: duration,
+          );
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump();
+          expect(
+            devices.media,
+            hasLength(1),
+            reason: 'Still playing at $position',
+          );
+          expect(remoteTitle(_detail.summary.title), findsOneWidget);
+          final slider = find.descendant(
+            of: remote,
+            matching: find.byType(Slider),
+          );
+          expect(
+            tester.widget<Slider>(slider).value,
+            position.inMilliseconds / 1000,
+          );
+        }
+        expect(media.requests, hasLength(2), reason: 'The next URL is ready');
+        devices.status = CastRemoteStatus(
+          transport: CastTransportState.playing,
+          currentUri: track,
+          matchesMedia: true,
+          position: duration,
+          duration: duration,
+        );
+        await tester.pump(const Duration(seconds: 1));
+        await _pumpFrames(tester);
+
+        expect(devices.calls, [
+          'set:a',
+          'play:a',
+          'danmaku:a:true',
+          'set:a',
+          'play:a',
+          'danmaku:a:true',
+        ]);
+        final handoff = devices.media.last.request;
+        expect(handoff.bvid, next.summary.id.value);
+        expect(handoff.cid, '456');
+        expect(handoff.position, Duration.zero);
+        expect(remoteTitle(next.summary.title), findsOneWidget);
+        expect(remoteTitle(_detail.summary.title), findsNothing);
+        // The last item keeps playing its tail without another handoff.
+        for (final second in [177, 178, 179]) {
+          devices.status = CastRemoteStatus(
+            transport: CastTransportState.playing,
+            matchesMedia: true,
+            position: Duration(seconds: second),
+            duration: duration,
+          );
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(devices.media, hasLength(2));
+        expect(media.requests, hasLength(2));
+        expect(findMaterialTooltip('暂停投屏'), findsOneWidget);
+        expect(session.isCastingRemotely, isTrue);
+        expect(session.part?.cid, _part.cid);
+        expect(engine.opens, 1);
+        expect(engine.activeSurfaces, 0);
+        expect(engine.currentSnapshot.desiredPlaying, isFalse);
+        expect(localNavigation, isEmpty);
+        devices.status = const CastRemoteStatus(
+          transport: CastTransportState.completed,
+          matchesMedia: true,
+          position: duration,
+          duration: duration,
+        );
+        await tester.pump(const Duration(seconds: 1));
+        await _pumpFrames(tester);
+        expect(remoteTitle('播放完毕'), findsOneWidget);
+        final slider = find.descendant(
+          of: remote,
+          matching: find.byType(Slider),
+        );
+        expect(
+          tester.widget<Slider>(slider).value,
+          duration.inSeconds.toDouble(),
+        );
+        expect(devices.media, hasLength(2));
+        await tester.pumpWidget(const SizedBox());
+        await _pumpFrames(tester);
+      },
+    );
+  }
+
+  for (final featured in [false, true]) {
+    testWidgets('chooses autoplay for the player mode (featured=$featured)', (
+      tester,
+    ) async {
+      final engine = _FakeEngine();
+      final session = _session(engine);
+      addTearDown(session.close);
+      await tester.pumpWidget(
+        _app(
+          session,
+          _FakeWindowService(),
+          AppSettings(autoPlay: true, featuredAutoPlay: false),
+          featured: featured,
+        ),
+      );
+      await _pumpFrames(tester);
+      expect(engine.opens, 1);
+      expect(session.snapshots.value.desiredPlaying, !featured);
+      expect(
+        engine.currentSnapshot.phase,
+        featured ? PlaybackPhase.ready : PlaybackPhase.playing,
+      );
+    });
+  }
+
+  for (final (featured, duringMediaLookup) in [
+    (true, false),
+    (false, false),
+    (false, true),
+  ]) {
+    testWidgets(
+      featured
+          ? 'featured casting repeats with its configured single-loop mode'
+          : 'mode revision revokes cast advance during ${duringMediaLookup ? 'media lookup' : 'episode lookup'}',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 820);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final session = _session(_FakeEngine());
+        addTearDown(session.close);
+        final window = _FakeWindowService();
+        final media = FakeCastMedia();
+        final devices = FakeCastDevices()..found = [castDevice('a')];
+        final initial = AppSettings(
+          autoPlay: true,
+          featuredAutoPlay: false,
+          playbackMode: featured ? PlaybackMode.pause : PlaybackMode.continuous,
+        );
+        final settings = ValueNotifier(initial);
+        addTearDown(settings.dispose);
+        const nextEpisode = (
+          request: CastMediaRequest(
+            bvid: 'BV1abc123456',
+            cid: '456',
+            quality: 80,
+          ),
+          title: '下一集',
+        );
+        final episodeLookup = Completer<CastingEpisode?>();
+        var lookups = 0;
+        final commands = CastingEpisodes(
+          canPick: (_) => false,
+          titleFor: (_) => null,
+          picker: (_, _) => null,
+          next:
+              (
+                _, {
+                required mode,
+                required continuousPlayback,
+                required continuousRelatedPlayback,
+                required isCurrent,
+              }) {
+                lookups++;
+                return duringMediaLookup
+                    ? Future.value(nextEpisode)
+                    : episodeLookup.future;
+              },
+        );
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              playbackSessionProvider.overrideWithValue(session),
+              castMediaRepositoryProvider.overrideWithValue(media),
+              castDeviceRepositoryFactoryProvider.overrideWithValue(
+                () => devices,
+              ),
+              settingsRepositoryProvider.overrideWithValue(
+                _Settings()..value = initial,
+              ),
+            ],
+            child: InputTestApp(
+              home: Scaffold(
+                body: ValueListenableBuilder(
+                  valueListenable: settings,
+                  builder: (_, settings, _) => PlaybackPageCommands(
+                    previousPart: () {},
+                    nextPart: () {},
+                    toggleInfo: () {},
+                    castingEpisodes: commands,
+                    child: _wrapFeaturedPlayer(
+                      featured,
+                      PlaybackPanel(
+                        detail: _detail,
+                        part: _part,
+                        settings: settings,
+                        onToggleComments: () {},
+                        window: window,
+                      ),
+                      navigationPlacement: null,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await _pumpFrames(tester);
+        expect(
+          session.playbackMode,
+          featured ? PlaybackMode.singleLoop : PlaybackMode.continuous,
+        );
+        expect(castRequestFor(session), isNotNull);
+        await _showControls(tester);
+        if (featured) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+          await _pumpFrames(tester);
+          await _showControls(tester);
+        }
+        await tester.tap(findMaterialTooltip('投屏'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('客厅电视 a'));
+        await tester.pumpAndSettle();
+        final track = devices.media.single.uri;
+        if (duringMediaLookup) media.pending = Completer<Uri>();
+        devices.status = CastRemoteStatus(
+          transport: CastTransportState.playing,
+          currentUri: track,
+          position: const Duration(seconds: 179),
+          duration: const Duration(minutes: 3),
+        );
+        await tester.pump(const Duration(seconds: 2));
+        devices.status = CastRemoteStatus(
+          transport: CastTransportState.stopped,
+          currentUri: track,
+          position: const Duration(minutes: 3),
+          duration: const Duration(minutes: 3),
+        );
+        await tester.pump(const Duration(seconds: 2));
+        await _pumpFrames(tester);
+
+        if (featured) {
+          expect(lookups, 0);
+          expect(devices.media.map((item) => item.request.cid), ['123', '123']);
+          expect(devices.media.last.request.position, Duration.zero);
+        } else {
+          expect(lookups, 1);
+          expect(media.requests, hasLength(duringMediaLookup ? 2 : 1));
+          final revision = session.playbackModeRevision;
+          settings.value = initial.copyWith(playbackMode: PlaybackMode.pause);
+          await _pumpFrames(tester);
+          settings.value = initial;
+          await _pumpFrames(tester);
+          expect(session.playbackMode, PlaybackMode.continuous);
+          expect(session.playbackModeRevision, greaterThan(revision));
+          if (duringMediaLookup) {
+            media.pending!.complete(Uri.parse('https://cdn.example/next.mp4'));
+          } else {
+            episodeLookup.complete(nextEpisode);
+          }
+          await _pumpFrames(tester);
+          expect(devices.media.map((item) => item.request.cid), ['123']);
+        }
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await _pumpFrames(tester);
+      },
+    );
+  }
+
   for (final mobileNavigation in [true, false]) {
     testWidgets(
       'narrow video collapses and resumes the same player, navigation=$mobileNavigation',
@@ -520,7 +1079,13 @@ void main() {
         final window = _FakeWindowService();
         addTearDown(session.close);
         await tester.pumpWidget(
-          _app(session, window, const AppSettings.defaults()),
+          _app(
+            session,
+            window,
+            const AppSettings.defaults(
+              swipeVolumeTarget: SwipeVolumeTarget.player,
+            ),
+          ),
         );
         await _pumpFrames(tester);
         await session.pause();
@@ -647,6 +1212,43 @@ void main() {
     );
   }
 
+  testWidgets(
+    'Windows HDR follows fullscreen and live settings without reopening media',
+    (tester) async {
+      final engine = _FakeEngine();
+      final session = _session(engine);
+      final window = _FakeWindowService();
+      addTearDown(session.close);
+      bool switching() => tester
+          .widget<VideoSurface>(find.byType(VideoSurface))
+          .autoSwitchSystemHdr;
+      Future<void> show(WindowsHdrSwitch mode) async {
+        await tester.pumpWidget(
+          _app(session, window, AppSettings(windowsHdrSwitch: mode)),
+        );
+        await _pumpFrames(tester);
+      }
+
+      await show(WindowsHdrSwitch.fullscreenOnly);
+      expect(switching(), isFalse);
+      await _showControls(tester);
+      await tester.tap(findMaterialTooltip('全屏（F）'));
+      await _pumpFrames(tester);
+      expect(window.fullScreen, isTrue);
+      expect(switching(), isTrue);
+      await tester.tap(findMaterialTooltip('退出全屏（Esc）'));
+      await _pumpFrames(tester);
+      expect(switching(), isFalse);
+      await show(WindowsHdrSwitch.always);
+      expect(switching(), isTrue);
+      await show(WindowsHdrSwitch.off);
+      expect(switching(), isFalse);
+      expect(engine.opens, 1);
+      await tester.pumpWidget(const SizedBox());
+      await _pumpFrames(tester);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
   testWidgets(
     'iOS listening fullscreen Back exits presentation without workspace navigation',
     (tester) async {
@@ -1738,6 +2340,7 @@ void main() {
               playbackSessionProvider.overrideWithValue(session),
             ],
             child: InputTestApp(
+              theme: BiliTheme.light(),
               shortcuts: settings.shortcuts,
               builder: AppNoticeHost.builder,
               home: Scaffold(
@@ -1819,10 +2422,21 @@ void main() {
         await tester.pumpAndSettle();
         final dialog = find.byKey(const ValueKey('player-danmaku-dialog'));
         expect(dialog, findsOneWidget);
-        final edit = tester.widget<EditableText>(
-          find.descendant(of: dialog, matching: find.byType(EditableText)),
+        final editor = find.descendant(
+          of: dialog,
+          matching: find.byType(EditableText),
         );
+        final edit = tester.widget<EditableText>(editor);
         expect(edit.focusNode.hasPrimaryFocus, isTrue);
+        await tester.enterText(editor, '测试弹幕');
+        await tester.pump();
+        expect(edit.controller.text, '测试弹幕');
+        expect(edit.style.color, Colors.white);
+        expect(Theme.of(tester.element(editor)).brightness, Brightness.dark);
+        final decorator = tester.widget<InputDecorator>(
+          find.descendant(of: dialog, matching: find.byType(InputDecorator)),
+        );
+        expect(decorator.decoration.filled, isNot(true));
         await tester.tap(findMaterialTooltip('关闭发送窗口'));
         await tester.pumpAndSettle();
         expect(window.fullScreen, fullscreen);
@@ -2056,6 +2670,13 @@ void main() {
           await _pumpFrames(tester);
           await _showControls(tester);
           final generation = session.sourceGeneration;
+          if (!session.isLive) {
+            engine._emit(
+              engine.currentSnapshot.copyWith(
+                duration: const Duration(hours: 1),
+              ),
+            );
+          }
           await session.seek(const Duration(seconds: 35));
           await _pumpFrames(tester);
           var position = session.snapshots.value.position;
@@ -2122,7 +2743,7 @@ void main() {
             }
             final time = session.isLive
                 ? find.text('直播中')
-                : find.textContaining(' / 03:00');
+                : find.textContaining(' / 1:00:00');
             expect(time, findsOneWidget);
             expect(
               tester.renderObject<RenderParagraph>(time).didExceedMaxLines,
@@ -2195,6 +2816,16 @@ void main() {
           await tester.tap(findMaterialTooltip('全屏（F）'));
           await _pumpFrames(tester);
           expect(window.fullScreen, isTrue);
+          if (!session.isLive) {
+            expect(
+              tester
+                  .renderObject<RenderParagraph>(
+                    find.textContaining(' / 1:00:00'),
+                  )
+                  .didExceedMaxLines,
+              isFalse,
+            );
+          }
           expect(findMaterialTooltip('音量'), findsOneWidget);
           expect(find.byKey(const Key('small-editor')), findsOneWidget);
           expect(session.snapshots.value.desiredPlaying, isFalse);
@@ -2306,28 +2937,36 @@ void main() {
                 index,
               );
               if (index == 0) {
-                final autoPlay = find.widgetWithText(SwitchListTile, '自动播放');
-                await tester.scrollUntilVisible(
-                  autoPlay,
-                  150,
-                  scrollable: find.descendant(
-                    of: find.byType(Dialog),
-                    matching: find.byWidgetPredicate(
-                      (widget) =>
-                          widget is Scrollable &&
-                          widget.axisDirection == AxisDirection.down,
+                final previous = settings.value;
+                for (final label in ['自动播放', '精选／上下滑自动播放']) {
+                  final toggle = find.widgetWithText(SwitchListTile, label);
+                  await tester.scrollUntilVisible(
+                    toggle,
+                    150,
+                    scrollable: find.descendant(
+                      of: find.byType(Dialog),
+                      matching: find.byWidgetPredicate(
+                        (widget) =>
+                            widget is Scrollable &&
+                            widget.axisDirection == AxisDirection.down,
+                      ),
                     ),
-                  ),
-                );
-                await Scrollable.ensureVisible(
-                  tester.element(autoPlay),
-                  alignment: .5,
-                );
-                await tester.pumpAndSettle();
-                final previous = settings.value.autoPlay;
-                await tester.tap(autoPlay);
-                await tester.pumpAndSettle();
-                expect(settings.value.autoPlay, !previous);
+                  );
+                  await Scrollable.ensureVisible(
+                    tester.element(toggle),
+                    alignment: .5,
+                  );
+                  await tester.pumpAndSettle();
+                  await tester.tap(toggle);
+                  await tester.pumpAndSettle();
+                  expect(settings.value.autoPlay, !previous.autoPlay);
+                  expect(
+                    settings.value.featuredAutoPlay,
+                    label == '自动播放'
+                        ? previous.featuredAutoPlay
+                        : !previous.featuredAutoPlay,
+                  );
+                }
               }
               await tester.tap(findMaterialTooltip('关闭'));
               await tester.pumpAndSettle();
@@ -2706,11 +3345,11 @@ void main() {
           expect(seekControls.enabled, isTrue);
           expect(
             seekControls.preview.value,
-            const Duration(seconds: 54),
+            const Duration(milliseconds: 43400),
             reason:
                 'picture $picture; duration ${seekControls.duration}; foreground ${tester.binding.lifecycleState}; phase ${engine.currentSnapshot.phase}',
           );
-          expect(find.text('00:54 / 03:00'), findsOneWidget);
+          expect(find.text('00:43 / 03:00'), findsOneWidget);
           expect(
             find.byKey(const ValueKey('player-swipe-seek-preview')),
             findsOneWidget,
@@ -2728,7 +3367,7 @@ void main() {
                     find.byKey(const ValueKey('playback-timeline-slider')),
                   )
                   .value,
-              closeTo(54000, 1),
+              closeTo(43400, 1),
             );
           } else {
             expect(
@@ -2737,7 +3376,7 @@ void main() {
                     find.byKey(const ValueKey('player-collapsed-progress')),
                   )
                   .value,
-              closeTo(54 / 180, .001),
+              closeTo(43.4 / 180, .001),
             );
           }
           final seekGate = Completer<void>();
@@ -2767,7 +3406,7 @@ void main() {
                     find.byKey(const ValueKey('playback-timeline-slider')),
                   )
                   .value,
-              closeTo(54000, 1),
+              closeTo(43400, 1),
             );
           } else {
             expect(
@@ -2776,12 +3415,15 @@ void main() {
                     find.byKey(const ValueKey('player-collapsed-progress')),
                   )
                   .value,
-              closeTo(54 / 180, .001),
+              closeTo(43.4 / 180, .001),
             );
           }
           seekGate.complete();
           await _pumpFrames(tester);
-          expect(engine.currentSnapshot.position, const Duration(seconds: 54));
+          expect(
+            engine.currentSnapshot.position,
+            const Duration(milliseconds: 43400),
+          );
           expect(engine.seeks, seeks + 1);
           expect(engine.opens, opens);
           expect(engine.currentSnapshot.desiredPlaying, before.desiredPlaying);
@@ -2839,9 +3481,9 @@ void main() {
               }
             });
             final seeks = engine.seeks;
-            final firstTarget = Duration(
-              seconds: firstInput == 'picture' ? 54 : 90,
-            );
+            final firstTarget = firstInput == 'picture'
+                ? const Duration(milliseconds: 43400)
+                : const Duration(seconds: 90);
             engine.nextSeek = gates[0];
             if (firstInput == 'picture') {
               final first = await tester.startGesture(start);
@@ -2869,7 +3511,8 @@ void main() {
             final controls = tester.widget<PlayerSeekControls>(
               find.byType(PlayerSeekControls),
             );
-            final secondTarget = firstTarget + const Duration(seconds: 24);
+            final secondTarget =
+                firstTarget + const Duration(milliseconds: 13400);
             expect(controls.preview.value, secondTarget);
             gates[0].complete();
             await _pumpFrames(tester);
@@ -2889,7 +3532,8 @@ void main() {
             final third = await tester.startGesture(start);
             await third.moveBy(Offset(-picture.width * .1, 0));
             await tester.pump();
-            final thirdTarget = secondTarget - const Duration(seconds: 12);
+            final thirdTarget =
+                secondTarget - const Duration(milliseconds: 6700);
             expect(controls.preview.value, thirdTarget);
             engine.nextSeek = gates[2];
             await third.up();
@@ -2913,7 +3557,7 @@ void main() {
             await _pumpFrames(tester);
             expect(
               engine.currentSnapshot.position,
-              thirdTarget + const Duration(seconds: 13),
+              thirdTarget + const Duration(milliseconds: 7700),
             );
             expect(engine.seeks, seeks + 4);
             expect(engine.opens, 1);
@@ -3213,10 +3857,25 @@ void main() {
   );
 
   for (final fullscreen in [false, true]) {
-    for (final enabled in [true, false]) {
+    for (final (enabled, target) in [
+      (true, SwipeVolumeTarget.player),
+      (false, SwipeVolumeTarget.player),
+      (true, const AppSettings.defaults().swipeVolumeTarget),
+    ]) {
       testWidgets(
-        'picture swipes adjust brightness and volume (fullscreen: $fullscreen, enabled: $enabled)',
+        'picture swipes adjust brightness and volume (fullscreen: $fullscreen, enabled: $enabled, target: $target)',
         (tester) async {
+          final systemVolume = target == SwipeVolumeTarget.system;
+          const channel = MethodChannel('bilisail/system_media_volume');
+          final messenger = tester.binding.defaultBinaryMessenger;
+          final systemWrites = <double>[];
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'get') return .3;
+            expect(call.method, 'set');
+            systemWrites.add(call.arguments as double);
+            return null;
+          });
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
           final engine = _FakeEngine();
           final session = _session(engine);
           final window = _FakeWindowService();
@@ -3225,7 +3884,10 @@ void main() {
             _app(
               session,
               window,
-              AppSettings(fullscreenSwipeControls: enabled),
+              AppSettings(
+                fullscreenSwipeControls: enabled,
+                swipeVolumeTarget: target,
+              ),
             ),
           );
           await _pumpFrames(tester);
@@ -3247,11 +3909,20 @@ void main() {
             Offset(0, -delta),
           );
           await _pumpFrames(tester);
+          final expectedPlayerVolume = enabled && !systemVolume ? 60 : 50;
           expect(
             engine.currentSnapshot.volume,
-            closeTo(enabled ? 60 : 50, .01),
+            closeTo(expectedPlayerVolume, .01),
           );
-          expect(find.text('音量 60%'), enabled ? findsOneWidget : findsNothing);
+          expect(
+            find.text(systemVolume ? '系统音量 40%' : '音量 60%'),
+            enabled ? findsOneWidget : findsNothing,
+          );
+          if (systemVolume) {
+            expect(systemWrites.last, closeTo(.4, .01));
+          } else {
+            expect(systemWrites, isEmpty);
+          }
 
           await tester.dragFrom(
             picture.topLeft + Offset(picture.width * .25, picture.height * .4),
@@ -3266,7 +3937,7 @@ void main() {
           }
           expect(
             engine.currentSnapshot.volume,
-            closeTo(enabled ? 60 : 50, .01),
+            closeTo(expectedPlayerVolume, .01),
           );
           expect(engine.currentSnapshot.desiredPlaying, before.desiredPlaying);
           expect(engine.currentSnapshot.rate, before.rate);
@@ -3298,7 +3969,13 @@ void main() {
           final window = _FakeWindowService(desktop: false);
           addTearDown(session.close);
           await tester.pumpWidget(
-            _app(session, window, const AppSettings.defaults()),
+            _app(
+              session,
+              window,
+              const AppSettings.defaults(
+                swipeVolumeTarget: SwipeVolumeTarget.player,
+              ),
+            ),
           );
           await _pumpFrames(tester);
           await _showControls(tester);
@@ -3340,7 +4017,10 @@ void main() {
           await swipe(start, Offset(-picture.width * .2, 0));
           await _pumpFrames(tester);
           expect(engine.seeks, seeks + 1);
-          expect(engine.currentSnapshot.position, const Duration(seconds: 6));
+          expect(
+            engine.currentSnapshot.position,
+            const Duration(milliseconds: 16600),
+          );
           await swipe(start, Offset(picture.width * .2, 0));
           expect(engine.seeks, seeks + 2);
           expect(engine.currentSnapshot.position, const Duration(seconds: 30));
@@ -3853,6 +4533,61 @@ void main() {
     expect(engine.activeSurfaces, 0);
   });
 
+  for (final fullScreen in [false, true]) {
+    testWidgets(
+      'skip shortcut follows the current button once per press, fullscreen=$fullScreen',
+      (tester) async {
+        final engine = _FakeEngine();
+        final session = _session(
+          engine,
+          sponsorRepository: _SponsorRepository(),
+        );
+        addTearDown(session.close);
+        const defaults = ShortcutSettings.defaults();
+        final settings = AppSettings(
+          shortcuts: fullScreen
+              ? defaults.withKeys(ShortcutAction.skipSegment, ['K'])
+              : defaults,
+        );
+        await tester.pumpWidget(_app(session, _FakeWindowService(), settings));
+        await _pumpFrames(tester);
+        if (fullScreen) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+          await _pumpFrames(tester);
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+        } else {
+          await tester.tap(find.byKey(const Key('search-field')));
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+          FocusManager.instance.primaryFocus?.unfocus();
+          await _pumpFrames(tester);
+        }
+        final key = fullScreen
+            ? LogicalKeyboardKey.keyK
+            : LogicalKeyboardKey.keyJ;
+        expect(
+          findMaterialTooltip(fullScreen ? '跳过赞助广告（K）' : '跳过赞助广告（J）'),
+          findsOneWidget,
+        );
+        expect(engine.seeks, 0);
+        await tester.sendKeyDownEvent(key);
+        await _pumpFrames(tester);
+        expect(engine.currentSnapshot.position, const Duration(seconds: 20));
+        expect(find.byKey(const ValueKey('player-sponsor-skip')), findsNothing);
+        engine._emit(engine.currentSnapshot.copyWith(position: Duration.zero));
+        await tester.sendKeyRepeatEvent(key);
+        await tester.sendKeyUpEvent(key);
+        expect(engine.seeks, 1);
+        await tester.sendKeyEvent(key);
+        await _pumpFrames(tester);
+        expect(engine.seeks, 2);
+        await tester.sendKeyEvent(key);
+        expect(engine.seeks, 2);
+        await tester.pumpWidget(const SizedBox());
+        await _pumpFrames(tester);
+      },
+    );
+  }
+
   for (final width in [400.0, 1280.0]) {
     for (final fullScreen in [false, true]) {
       testWidgets(
@@ -4035,6 +4770,63 @@ void main() {
       await _pumpFrames(tester);
     });
   }
+
+  testWidgets('subtitle fonts update in normal and fullscreen playback', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 1000);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _FakeEngine();
+    final session = _session(engine, repository: _MenuRepository());
+    addTearDown(session.close);
+    final window = _FakeWindowService();
+    final repository = _Settings();
+    const defaults = AppSettings.defaults();
+    final theme = BiliTheme.light(font: AppFontPreference.douyinSans);
+
+    Future<void> updateFont(SubtitleFontPreference font) async {
+      await tester.pumpWidget(
+        _app(
+          session,
+          window,
+          defaults.copyWith(subtitleFont: font),
+          width: 1280,
+          theme: theme,
+          settingsRepository: repository,
+        ),
+      );
+      await _pumpFrames(tester);
+    }
+
+    String? renderedFont() => tester
+        .renderObject<RenderParagraph>(find.text('字幕回归'))
+        .text
+        .style
+        ?.fontFamily;
+
+    await updateFont(SubtitleFontPreference.interface);
+    await session.pause();
+    await session.selectSubtitle(0);
+    await _pumpFrames(tester);
+    final generation = session.sourceGeneration;
+    expect(renderedFont(), 'Douyin Sans');
+
+    await updateFont(SubtitleFontPreference.harmonyOsSans);
+    expect(renderedFont(), 'HarmonyOS Sans');
+    await _showControls(tester);
+    await tester.tap(findMaterialTooltip('全屏（F）'));
+    await _pumpFrames(tester);
+    expect(renderedFont(), 'HarmonyOS Sans');
+
+    await updateFont(SubtitleFontPreference.system);
+    expect(renderedFont(), isNull);
+    await updateFont(SubtitleFontPreference.interface);
+    expect(renderedFont(), 'Douyin Sans');
+    expect(session.sourceGeneration, generation);
+    expect(engine.opens, 1);
+  });
 
   testWidgets('large subtitle distance stays fixed and within the player', (
     tester,
@@ -4288,6 +5080,76 @@ void main() {
     );
   }
 
+  testWidgets('playback time fits with proportional digits in both layouts', (
+    tester,
+  ) async {
+    const fontFamily = 'Playback time test font';
+    await tester.runAsync(
+      () =>
+          (FontLoader(fontFamily)..addFont(
+                rootBundle.load('assets/fonts/douyin_sans/DouyinSansBold.ttf'),
+              ))
+              .load(),
+    );
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final engine = _FakeEngine();
+    final session = _session(engine);
+    final window = _FakeWindowService();
+    final theme = BiliTheme.light(
+      font: AppFontPreference.installed,
+      systemFontFamily: fontFamily,
+    );
+    addTearDown(session.close);
+
+    for (final (width, textScale, row) in [
+      (1200.0, 1.0, 'standard-control-row'),
+      (320.0, 2.0, 'small-window-control-row'),
+    ]) {
+      await tester.pumpWidget(
+        _app(
+          session,
+          window,
+          const AppSettings.defaults(),
+          width: width,
+          textScale: textScale,
+          theme: theme,
+        ),
+      );
+      await _pumpFrames(tester);
+      await _showControls(tester);
+      await session.pause();
+      engine._emit(
+        engine.currentSnapshot.copyWith(
+          duration: const Duration(milliseconds: 690105), // BV1jEyZzHEUY
+        ),
+      );
+      await _pumpFrames(tester);
+      expect(find.byKey(ValueKey(row)), findsOneWidget);
+
+      for (final (seconds, label) in [(209, '03:29'), (488, '08:08')]) {
+        await session.seek(Duration(seconds: seconds));
+        await _pumpFrames(tester);
+        final time = find.text('$label / 11:30');
+        expect(
+          tester.renderObject<RenderParagraph>(time).didExceedMaxLines,
+          isFalse,
+          reason: '$row at $label',
+        );
+        expect(
+          tester.getRect(time).width,
+          closeTo(tester.getSize(time).width, 0.01),
+          reason: '$row should fit $label at the configured text scale',
+        );
+      }
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await _pumpFrames(tester);
+  });
+
   testWidgets('cached controls sizing follows duration, rate and text scale', (
     tester,
   ) async {
@@ -4305,18 +5167,30 @@ void main() {
     await _pumpFrames(tester);
     await _showControls(tester);
     await session.pause();
-    await _pumpFrames(tester);
-    final initialWidth = tester.getSize(find.text('00:00 / 03:00')).width;
     engine._emit(
       engine.currentSnapshot.copyWith(
-        duration: const Duration(minutes: 600),
+        duration: const Duration(minutes: 59, seconds: 59),
+      ),
+    );
+    await _pumpFrames(tester);
+    final timeSlot = find.byKey(const ValueKey('player-time-label'));
+    expect(find.text('00:00 / 59:59'), findsOneWidget);
+    final initialWidth = tester.getSize(timeSlot).width;
+    engine._emit(
+      engine.currentSnapshot.copyWith(
+        duration: const Duration(hours: 10),
         rate: 3,
       ),
     );
     await _pumpFrames(tester);
-    final longWidth = tester.getSize(find.text('00:00 / 600:00')).width;
+    expect(find.text('00:00 / 10:00:00'), findsOneWidget);
+    final longWidth = tester.getSize(timeSlot).width;
     expect(longWidth, greaterThan(initialWidth));
     expect(find.text('3.0x'), findsOneWidget);
+    await session.seek(const Duration(hours: 1));
+    await _pumpFrames(tester);
+    final elapsed = find.text('1:00:00 / 10:00:00');
+    expect(tester.getSize(timeSlot).width, longWidth);
     await tester.pumpWidget(
       _app(
         session,
@@ -4327,9 +5201,10 @@ void main() {
       ),
     );
     await _pumpFrames(tester);
+    expect(tester.getSize(timeSlot).width, greaterThan(longWidth));
     expect(
-      tester.getSize(find.text('00:00 / 600:00')).width,
-      greaterThan(longWidth),
+      tester.renderObject<RenderParagraph>(elapsed).didExceedMaxLines,
+      isFalse,
     );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
@@ -5297,17 +6172,23 @@ void main() {
         );
         await tester.tap(hide);
         await _pumpFrames(tester);
+        final backWhenCollapsed =
+            placement == FeaturedNavigationPlacement.bottom
+            ? findsOneWidget
+            : findsNothing;
+        expect(back.hitTestable(), backWhenCollapsed);
         expect(icon(show, Icons.zoom_in_map_rounded), findsOneWidget);
         expect(hideOverlays.hitTestable(), findsOneWidget);
         expect(find.byType(FeaturedVideoOverlay), findsOneWidget);
 
         await session.setAudioOnly(true);
         await _pumpFrames(tester);
-        expect(back.hitTestable(), findsNothing);
+        expect(back.hitTestable(), backWhenCollapsed);
         expect(home.hitTestable(), findsNothing);
         expect(show.hitTestable(), findsOneWidget);
         await tester.tap(show);
         await _pumpFrames(tester);
+        expect(back.hitTestable(), findsNothing);
         expect(icon(hide, Icons.zoom_out_map_rounded), findsOneWidget);
         expect(hideOverlays.hitTestable(), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
@@ -5653,6 +6534,63 @@ void main() {
       await _pumpFrames(tester);
     },
   );
+
+  testWidgets('featured overlays hold dynamic controls until hover ends', (
+    tester,
+  ) async {
+    final session = _session(_FakeEngine());
+    addTearDown(session.close);
+    await tester.pumpWidget(
+      _app(
+        session,
+        _FakeWindowService(),
+        AppSettings(playerControlsMode: PlayerControlsMode.dynamic),
+        width: 800,
+        playerHeight: 440,
+        featured: true,
+      ),
+    );
+    await _pumpFrames(tester);
+    final bar = find.byKey(const ValueKey('player-controls')).hitTestable();
+    final overlay = find.byType(FeaturedVideoOverlay);
+    final title = find.descendant(
+      of: overlay,
+      matching: find.text(_detail.summary.title),
+    );
+    final comment = findMaterialTooltip('评论');
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(-10, -10));
+    for (final target in [title, comment]) {
+      final point = tester.getCenter(target);
+      await mouse.moveTo(point);
+      await tester.pump(const Duration(seconds: 3));
+      expect(bar, findsOneWidget);
+      expect(tester.getCenter(target), point);
+    }
+
+    final gap = Offset(
+      tester.getRect(find.byType(FeaturedVideoActions)).left - 4,
+      tester.getCenter(title).dy,
+    );
+    await mouse.moveTo(gap);
+    await tester.pump(const Duration(milliseconds: 2499));
+    expect(bar, findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(bar, findsNothing);
+
+    await mouse.moveTo(_surfacePoint(tester));
+    await _pumpSurfaceTap(tester);
+    await mouse.moveTo(tester.getCenter(comment));
+    // A separate touch can remove the overlay without moving the mouse.
+    await tester.tap(findMaterialTooltip('隐藏视频信息和互动按钮'));
+    await tester.pump();
+    expect(overlay, findsNothing);
+    await tester.pump(const Duration(seconds: 3));
+    expect(bar, findsNothing);
+    await mouse.removePointer();
+    await tester.pumpWidget(const SizedBox());
+    await _pumpFrames(tester);
+  });
 
   testWidgets('featured overlays settle immediately with reduced motion', (
     tester,
@@ -6391,8 +7329,9 @@ void main() {
         final generation = firstSession.sourceGeneration;
         router.go('/video/${second.summary.id.value}');
         await _pumpFrames(tester);
-        if (mode == WorkspaceNavigationMode.dualTabs) {
+        if (mode != WorkspaceNavigationMode.multipleTabs) {
           expect(sessions.length, 1);
+          expect(firstSession.sourceGeneration, greaterThan(generation));
           expect(firstSession.detail?.summary.id, second.summary.id);
           expect((firstSession.engine as _FakeEngine).activeSurfaces, 1);
           await firstSession.pause();
@@ -6400,6 +7339,9 @@ void main() {
           await tester.binding.handlePopRoute();
           await _pumpFrames(tester);
           expect(firstSession.detail?.summary.id, _detail.summary.id);
+          expect(firstSession.snapshots.value.phase, PlaybackPhase.playing);
+          await firstSession.pause();
+          await firstSession.setRate(1.5);
           expect(
             firstSession.snapshots.value.position,
             const Duration(milliseconds: 1234),
@@ -6440,6 +7382,12 @@ void main() {
           await tester.binding.handlePopRoute();
           await _pumpFrames(tester);
           expect(firstSession.detail?.summary.id, _detail.summary.id);
+          expect(firstSession.snapshots.value.desiredPlaying, isFalse);
+          expect(
+            firstSession.snapshots.value.phase,
+            isNot(PlaybackPhase.playing),
+          );
+          expect(firstSession.snapshots.value.rate, 1.5);
           await tester.binding.handlePopRoute();
           await _pumpFrames(tester);
           expect(find.byType(PlaybackPanel), findsNothing);
@@ -6497,43 +7445,6 @@ void main() {
         expect(firstSession.sourceGeneration, generation);
         expect((firstSession.engine as _FakeEngine).activeSurfaces, 0);
         expect((secondSession.engine as _FakeEngine).activeSurfaces, 1);
-        if (mode == WorkspaceNavigationMode.singlePage) {
-          await secondSession.pause();
-          await secondSession.seek(const Duration(seconds: 24));
-          await tester.binding.handlePopRoute();
-          await _pumpFrames(tester);
-          expect(firstSession.sourceGeneration, generation);
-          expect(
-            firstSession.snapshots.value.position,
-            const Duration(milliseconds: 1234),
-          );
-          expect(firstSession.snapshots.value.phase, PlaybackPhase.playing);
-          expect(secondSession.media, isNull);
-          expect((firstSession.engine as _FakeEngine).activeSurfaces, 1);
-          await firstSession.pause();
-          await firstSession.setRate(1.5);
-          router.go('/video/${second.summary.id.value}');
-          await _pumpFrames(tester);
-          await tester.binding.handlePopRoute();
-          await _pumpFrames(tester);
-          expect(firstSession.sourceGeneration, generation);
-          expect(firstSession.snapshots.value.phase, PlaybackPhase.paused);
-          expect(firstSession.snapshots.value.desiredPlaying, isFalse);
-          expect(firstSession.snapshots.value.rate, 1.5);
-          await tester.binding.handlePopRoute();
-          await _pumpFrames(tester);
-          expect(find.byType(PlaybackPanel, skipOffstage: false), findsNothing);
-          expect(firstSession.media, isNull);
-          await tester.pumpWidget(const SizedBox());
-          await _pumpFrames(tester);
-          final closing = manager.close();
-          for (var i = 0; i < 5; i++) {
-            await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-            await tester.pump();
-          }
-          await closing;
-          return;
-        }
         // Mode changes preserve the page/provider identity and media sources.
         final container = ProviderScope.containerOf(
           tester.element(find.byType(PlaybackPanel).last),
@@ -7975,7 +8886,7 @@ void main() {
   });
 
   testWidgets(
-    'resizing shrinks the editor then switches controls without reopening media',
+    'resizing replaces the editor before switching to compact controls',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1400, 1100);
@@ -7993,9 +8904,12 @@ void main() {
             const AppSettings.defaults(),
             width: width,
             textScale: textScale,
-            composer: (_) => const SizedBox(
+            composer: (context) => SizedBox(
               height: 36,
-              child: TextField(key: Key('responsive-composer')),
+              child: TextField(
+                key: const Key('responsive-composer'),
+                controller: DanmakuComposerDraft.maybeOf(context),
+              ),
             ),
           ),
         );
@@ -8054,7 +8968,26 @@ void main() {
       );
       await tester.tap(findMaterialTooltip('关闭'));
       await tester.pumpAndSettle();
-      for (final width in [640.0, 480.0, 320.0]) {
+      final send = findMaterialTooltip('发送弹幕');
+      await resize(640);
+      expect(
+        find.byKey(const ValueKey('standard-control-row')),
+        findsOneWidget,
+      );
+      expect(field, findsNothing);
+      expect(send.hitTestable(), findsOneWidget);
+      expect(tester.getSize(send).width, 40);
+      expect(findMaterialTooltip('更多播放选项'), findsNothing);
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      final dialog = find.byKey(const ValueKey('player-danmaku-dialog'));
+      expect(dialog, findsOneWidget);
+      expect(find.text('保留弹幕草稿'), findsOneWidget);
+      await tester.enterText(field, '弹窗编辑后的草稿');
+      await tester.tap(findMaterialTooltip('关闭发送窗口'));
+      await tester.pumpAndSettle();
+      expect(dialog, findsNothing);
+      for (final width in [480.0, 320.0]) {
         await resize(width);
         expect(
           find.byKey(const ValueKey('small-window-control-row')),
@@ -8079,15 +9012,17 @@ void main() {
       await _pumpFrames(tester);
       expect(engine.currentSnapshot.desiredPlaying, isFalse);
       await resize(1200);
-      expect(find.text('保留弹幕草稿'), findsOneWidget);
+      expect(find.text('弹窗编辑后的草稿'), findsOneWidget);
       expect(engine.opens, 1);
       expect(engine.maxSurfaces, 1);
       expect(engine.currentSnapshot.position, const Duration(seconds: 45));
       await resize(940, textScale: 2);
       expect(
-        find.byKey(const ValueKey('small-window-control-row')),
+        find.byKey(const ValueKey('standard-control-row')),
         findsOneWidget,
       );
+      expect(field, findsNothing);
+      expect(send.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await _pumpFrames(tester);
@@ -8102,7 +9037,7 @@ void main() {
         ('offline', const OfflinePlaybackTarget('local-task'), 740),
       ]) {
     testWidgets(
-      'toolbar measures quality and rate before switching for $content',
+      'toolbar keeps full controls with a send button when resizing $content',
       (tester) async {
         tester.view.devicePixelRatio = 1;
         tester.view.physicalSize = const Size(1400, 1000);
@@ -8158,12 +9093,40 @@ void main() {
           );
         }
 
+        final field = find.byKey(const Key('threshold-composer'));
         expectCastingInTopBar();
-        expect(
-          tester.getSize(find.byKey(const Key('threshold-composer'))).width,
-          greaterThanOrEqualTo(200),
-        );
+        expect(tester.getSize(field).width, greaterThanOrEqualTo(200));
+        void expectSendWithFullControls() {
+          final bar = find.byKey(const ValueKey('standard-control-row'));
+          final send = findMaterialTooltip('发送弹幕');
+          final danmakuToggle = findMaterialTooltip('关闭弹幕');
+          expect(bar, findsOneWidget);
+          expect(field, findsNothing);
+          expect(findMaterialTooltip('更多播放选项'), findsNothing);
+          for (final tooltip in [
+            '发送弹幕',
+            '音量',
+            session.isLive ? '直播清晰度与线路' : '清晰度',
+            if (!session.isLive) '播放速度',
+          ]) {
+            expect(
+              find.descendant(
+                of: bar,
+                matching: findMaterialTooltip(tooltip).hitTestable(),
+              ),
+              findsOneWidget,
+            );
+          }
+          expect(
+            tester.getRect(send).right,
+            tester.getRect(danmakuToggle).left,
+          );
+        }
+
         await resize(width - 80);
+        expectSendWithFullControls();
+        expectCastingInTopBar();
+        await resize(320);
         expect(
           find.byKey(const ValueKey('small-window-control-row')),
           findsOneWidget,
@@ -8179,6 +9142,9 @@ void main() {
         );
         expect(find.byIcon(Icons.airplanemode_active), findsNothing);
         expectCastingInTopBar();
+        tester.view.physicalSize = Size(width - 80, 1000);
+        await _pumpFrames(tester);
+        expectSendWithFullControls();
         expect(engine.opens, 1);
         expect(engine.maxSurfaces, 1);
         expect(engine.currentSnapshot.desiredPlaying, isFalse);
@@ -10569,7 +11535,7 @@ void main() {
           'content=$content fullscreen=$fullScreen compact=$compact',
           (tester) async {
             tester.view.devicePixelRatio = 1;
-            tester.view.physicalSize = Size(compact ? 390 : 1400, 900);
+            tester.view.physicalSize = Size(compact ? 320 : 1400, 900);
             addTearDown(tester.view.resetPhysicalSize);
             addTearDown(tester.view.resetDevicePixelRatio);
             final engine = _FakeEngine();
@@ -10603,6 +11569,10 @@ void main() {
               await _pumpFrames(tester);
             }
             if (compact) {
+              expect(
+                find.byKey(const ValueKey('compact-control-row')),
+                findsOneWidget,
+              );
               await tester.tap(findMaterialTooltip('发送弹幕'));
               await _pumpFrames(tester);
             }
@@ -12249,6 +13219,7 @@ final class _SponsorRepository implements SponsorRepository {
     VideoId video,
     String cid, {
     required List<String> categories,
+    Uri? serverUrl,
     required RequestCancellation cancellation,
   }) async => const [
     SponsorSegment(

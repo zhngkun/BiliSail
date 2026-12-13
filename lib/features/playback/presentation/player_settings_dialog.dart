@@ -5,10 +5,14 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../shared/ui/app_dialog.dart';
+import '../../../core/presentation/television_scope.dart';
+import '../../../shared/ui/television_step_slider.dart';
 import '../../../shared/ui/playback_rate_options_setting.dart';
 import '../../../shared/ui/danmaku_settings_controls.dart';
 import '../../../shared/ui/android_audio_output_settings.dart';
 import '../../../shared/ui/player_controls_mode_setting.dart';
+import '../../../shared/ui/sponsor_block_server_setting.dart';
+import '../../../shared/ui/system_font_picker.dart';
 import '../../settings/application/settings_controller.dart';
 import '../../settings/domain/app_settings.dart';
 import '../application/playback_session.dart';
@@ -69,15 +73,28 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
         child: Text('$label  ${suffix ?? value.toStringAsFixed(2)}'),
       ),
-      Slider(
-        key: key,
-        value: value.clamp(min, max),
-        min: min,
-        max: max,
-        divisions: divisions,
-        onChanged: (value) =>
-            unawaited(_update((current) => change(current, value))),
-      ),
+      if (TelevisionScope.active(context))
+        TelevisionStepSlider(
+          key: key,
+          label: label,
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          divisions: divisions ?? 100,
+          fractionDigits: 2,
+          save: (value) =>
+              unawaited(_update((current) => change(current, value))),
+        )
+      else
+        Slider(
+          key: key,
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          divisions: divisions,
+          onChanged: (value) =>
+              unawaited(_update((current) => change(current, value))),
+        ),
     ],
   );
 
@@ -110,6 +127,7 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                       child: Text('播放器设置', style: TextStyle(fontSize: 18)),
                     ),
                     IconButton(
+                      autofocus: TelevisionScope.active(context),
                       tooltip: '关闭',
                       onPressed: () => Navigator.pop(context),
                       icon: const Icon(Icons.close),
@@ -158,6 +176,11 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                           '自动播放',
                           s.autoPlay,
                           (c, v) => c.copyWith(autoPlay: v),
+                        ),
+                        _switch(
+                          '精选／上下滑自动播放',
+                          s.featuredAutoPlay,
+                          (c, v) => c.copyWith(featuredAutoPlay: v),
                         ),
                         SwitchListTile(
                           title: const Text('自动跳过官方片头／片尾'),
@@ -370,20 +393,16 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                             onDriver: (driver) => unawaited(
                               _update(
                                 (c) => c.copyWith(
-                                  androidAudioOutput: (
-                                    driver: driver,
-                                    mode: c.androidAudioOutput.mode,
-                                  ),
+                                  androidAudioOutput: c.androidAudioOutput
+                                      .copyWith(driver: driver),
                                 ),
                               ),
                             ),
                             onMode: (mode) => unawaited(
                               _update(
                                 (c) => c.copyWith(
-                                  androidAudioOutput: (
-                                    driver: c.androidAudioOutput.driver,
-                                    mode: mode,
-                                  ),
+                                  androidAudioOutput: c.androidAudioOutput
+                                      .copyWith(mode: mode),
                                 ),
                               ),
                             ),
@@ -429,7 +448,7 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                         const Padding(
                           padding: EdgeInsets.all(16),
                           child: Text(
-                            '默认清晰度、自动播放和续播用于新打开的点播内容。进入新直播间时会自动起播。播放页调整的倍速和音量由本次运行中的后续播放继承，重启后使用默认值。未在播放页调整时，修改默认值也会应用到当前播放。',
+                            '默认清晰度和续播用于新打开的点播内容。「自动播放」适用于普通点播。进入新直播间时会自动起播。播放页调整的倍速和音量由本次运行中的后续播放继承，重启后使用默认值。未在播放页调整时，修改默认值也会应用到当前播放。',
                           ),
                         ),
                       ],
@@ -453,6 +472,54 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                           '默认开启字幕',
                           s.subtitlesEnabled,
                           (c, v) => c.copyWith(subtitlesEnabled: v),
+                        ),
+                        ListTile(
+                          title: const Text('字幕字体'),
+                          subtitle: DropdownButton<SubtitleFontPreference>(
+                            isExpanded: true,
+                            value: s.subtitleFont,
+                            items: [
+                              for (final entry in {
+                                SubtitleFontPreference.interface: '跟随界面字体',
+                                SubtitleFontPreference.system: '系统默认',
+                                SubtitleFontPreference.harmonyOsSans:
+                                    'HarmonyOS Sans',
+                                SubtitleFontPreference.douyinSans: '抖音美好体',
+                                if (s.subtitleFont ==
+                                    SubtitleFontPreference.installed)
+                                  SubtitleFontPreference.installed: '已安装字体',
+                              }.entries)
+                                DropdownMenuItem(
+                                  value: entry.key,
+                                  child: Text(entry.value),
+                                ),
+                            ],
+                            onChanged: (font) {
+                              if (font == null) return;
+                              unawaited(
+                                _update((c) => c.copyWith(subtitleFont: font)),
+                              );
+                            },
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: SystemFontPicker(
+                            family:
+                                s.subtitleFont ==
+                                    SubtitleFontPreference.installed
+                                ? s.subtitleSystemFontFamily
+                                : null,
+                            onSelected: (family) => unawaited(
+                              _update(
+                                (c) => c.copyWith(
+                                  subtitleFont:
+                                      SubtitleFontPreference.installed,
+                                  subtitleSystemFontFamily: family,
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                         _slider(
                           '字幕字号',
@@ -514,6 +581,12 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                             },
                           ),
                         ),
+                        SponsorBlockServerSetting(
+                          serverUrl: s.sponsorBlockServerUrl,
+                          onChanged: (value) => _update(
+                            (c) => c.copyWith(sponsorBlockServerUrl: value),
+                          ),
+                        ),
                         _slider(
                           '跳过按钮底部距离',
                           s.sponsorBlockBottomPadding,
@@ -545,7 +618,7 @@ class _PlayerSettingsDialogState extends ConsumerState<_PlayerSettingsDialog> {
                         const Padding(
                           padding: EdgeInsets.all(16),
                           child: Text(
-                            '开启后向 bsbsb.top 查询当前 BV / CID 的社区片段。不会传递账号 Cookie，不上报跳过次数，也不提交片段。手动回看已跳过片段时不会反复自动跳过。',
+                            '开启后向所选服务器查询当前 BV / CID 的社区片段。不会传递账号 Cookie，不上报跳过次数，也不提交片段。手动回看已跳过片段时不会反复自动跳过。',
                           ),
                         ),
                       ],

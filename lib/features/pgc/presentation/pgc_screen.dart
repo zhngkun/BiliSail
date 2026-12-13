@@ -10,13 +10,18 @@ import '../../../domain/content_link.dart';
 import '../../../shared/ui/content_link_scope.dart';
 
 import '../../../core/input/input_stroke.dart';
+import '../../../core/network/api_requests.dart';
 import '../../../domain/video.dart';
 import '../../../domain/playback_mode.dart';
 import '../../../domain/responsive_layout_settings.dart';
 import '../../../core/input/shortcut_dispatcher.dart';
 import '../../../core/presentation/input_scope.dart';
+import '../../../core/presentation/television_playback_scope.dart';
+import '../../../shared/ui/television_playback_layout.dart';
 import '../../playback/application/playback_session.dart';
+import '../../playback/domain/casting.dart';
 import '../../../shared/ui/playback_page_commands.dart';
+import '../../../shared/ui/episode_list.dart';
 import '../../../shared/ui/playback_layout_builder.dart';
 import '../../../shared/ui/playback_split_layout.dart';
 import '../../../shared/ui/width_layout_builder.dart';
@@ -30,6 +35,7 @@ import '../../../shared/ui/playback_page_layout.dart';
 import '../../../shared/ui/playback_sidebar_toggle.dart';
 import '../../../shared/ui/scroll_collapsing_header.dart';
 import '../../../shared/ui/playback_info_tabs.dart';
+import '../../../shared/ui/playback_selection_area.dart';
 import '../../../shared/ui/comment_detail_builder.dart';
 import '../../../domain/course_address.dart';
 import '../../../shared/ui/state_view.dart';
@@ -261,16 +267,32 @@ final class _PgcScreenState extends ConsumerState<PgcScreen> {
     widget.onTitleAvailable?.call(season.title);
     final selected = state.selectedEpisode;
     final player = _player(season, selected);
+    final tv = TelevisionPlaybackScope.maybeOf(context);
+    void showTab(int index) {
+      if (tv != null && !tv.showingDetails) tv.toggleDetails();
+      setState(() => _tab = index);
+    }
+
     return PlaybackPageCommands(
+      episodePicker: season.episodes.isEmpty
+          ? null
+          : (close) => _episodePicker(context, season, selected, (episode) {
+              close();
+              _selectEpisode(episode);
+            }),
+      castingEpisodes: season.course ? null : _castingEpisodes(season),
       previousPart: () => _stepEpisode(season, selected, -1),
       nextPart: () => _stepEpisode(season, selected, 1),
+      hasPrevious:
+          selected != null && adjacentPgcEpisode(season, selected, -1) != null,
       hasNext:
           selected != null && adjacentPgcEpisode(season, selected, 1) != null,
       onCompleted: () => _stepEpisode(season, selected, 1, completed: true),
       onLoopCompleted: () =>
           _stepEpisode(season, selected, 1, completed: true, loop: true),
-      toggleInfo: _toggleInfo,
+      toggleInfo: tv?.toggleDetails ?? _toggleInfo,
       toggleDescription: () {
+        if (tv != null) return showTab(0);
         if (_infoVisible &&
             PlaybackSplitLayout.readInfoBelow(_sidebarKey.currentContext)) {
           _toggleDescription(season.id, below: true);
@@ -281,15 +303,17 @@ final class _PgcScreenState extends ConsumerState<PgcScreen> {
           _tab = 0;
         });
       },
-      toggleComments: () => setState(() {
-        _tab = _infoVisible && tab == 1 ? 0 : 1;
-        _infoVisibilityOverride = true;
-      }),
+      toggleComments: tv != null
+          ? () => showTab(1)
+          : () => setState(() {
+              _tab = _infoVisible && tab == 1 ? 0 : 1;
+              _infoVisibilityOverride = true;
+            }),
       child: WidthLayoutBuilder(
         builder: (context, width) {
           final layout = ResponsiveLayoutScope.of(context);
-          final wide = width >= layout.playbackSideBySideWidth;
-          final showInfo = _infoVisible;
+          final wide = tv != null || width >= layout.playbackSideBySideWidth;
+          final showInfo = tv?.showingDetails ?? _infoVisible;
           final info = Material(
             key: _sidebarKey,
             color: Theme.of(context).colorScheme.surface,
@@ -417,6 +441,13 @@ final class _PgcScreenState extends ConsumerState<PgcScreen> {
               ],
             ),
           );
+          if (tv != null) {
+            return TelevisionPlaybackLayout(
+              scope: tv,
+              player: player,
+              info: info,
+            );
+          }
           return PlaybackLayoutBuilder(
             builder: (context, constraints, listening) =>
                 PlaybackLayoutSnapshot(
@@ -639,7 +670,7 @@ final class _PgcScreenState extends ConsumerState<PgcScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: SelectionArea(
+                child: PlaybackSelectionArea(
                   child: Text(
                     season.title,
                     style: text.titleMedium?.copyWith(
@@ -731,13 +762,137 @@ final class _PgcScreenState extends ConsumerState<PgcScreen> {
         key: ValueKey('pgc-season-episodes-${season.seasonId}'),
         season: season,
         selected: selected,
-        onSelect: (episode) {
-          final changed = ref
-              .read(pgcControllerProvider(_locator).notifier)
-              .selectEpisode(episode.id);
-          if (changed) widget.onEpisodeChanged?.call(episode);
-        },
+        onSelect: _selectEpisode,
       );
+
+  Widget _episodePicker(
+    BuildContext context,
+    PgcSeason season,
+    PgcEpisode? selected,
+    ValueChanged<PgcEpisode> onSelect, {
+    bool requirePlayable = false,
+  }) {
+    final height = episodeTitleHeight(context);
+    return EpisodeList(
+      current: selected?.id,
+      rows: [
+        for (final section in season.episodeGroups.entries) ...[
+          if (season.episodeGroups.length > 1)
+            (
+              id: section.key,
+              height: height,
+              build: (_) => EpisodeTitle(section.key),
+            ),
+          for (final episode in section.value)
+            (
+              id: episode.id,
+              height: height,
+              build: (_) => EpisodeTitle(
+                episode.displayTitle,
+                selected: selected?.id == episode.id,
+                onTap: !requirePlayable || episode.playable
+                    ? () => onSelect(episode)
+                    : null,
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  CastingEpisodes _castingEpisodes(PgcSeason season) {
+    final locator = _locator;
+    final epochOf = ref.read(sessionEpochProvider);
+    final epoch = epochOf();
+    bool active() => mounted && _locator == locator && epochOf() == epoch;
+    PgcEpisode? currentEpisode(CastMediaRequest current) {
+      if (!active() ||
+          current.isLive ||
+          (current.seasonId != null && current.seasonId != season.seasonId)) {
+        return null;
+      }
+      final cid = current.cid;
+      final id = current.episodeId;
+      if (id == null) {
+        return cid == null
+            ? null
+            : season.episodes
+                  .where((episode) => episode.cid == cid)
+                  .singleOrNull;
+      }
+      final episode = season.episode(PgcEpisodeId(id));
+      return cid == null || episode?.cid == cid ? episode : null;
+    }
+
+    String title(PgcEpisode episode) =>
+        '${season.title} · ${episode.displayTitle}';
+
+    CastingEpisode target(CastMediaRequest current, PgcEpisode episode) => (
+      request: CastMediaRequest(
+        episodeId: episode.episodeId,
+        seasonId: season.seasonId,
+        aid: episode.aid,
+        bvid: episode.bvid,
+        cid: episode.cid,
+        quality: current.quality,
+        speed: current.speed,
+        danmakuEnabled: current.danmakuEnabled,
+      ),
+      title: title(episode),
+    );
+
+    return CastingEpisodes(
+      titleFor: (current) => switch (currentEpisode(current)) {
+        final episode? => title(episode),
+        null => null,
+      },
+      canPick: (current) {
+        final selected = currentEpisode(current);
+        return selected != null &&
+            season.episodes.any(
+              (episode) => episode.playable && episode.id != selected.id,
+            );
+      },
+      picker: (current, onSelect) {
+        final selected = currentEpisode(current);
+        if (selected == null) return null;
+        return Builder(
+          builder: (context) =>
+              _episodePicker(context, season, selected, (episode) {
+                if (active() && episode.id != selected.id) {
+                  onSelect(target(current, episode));
+                }
+              }, requirePlayable: true),
+        );
+      },
+      next:
+          (
+            current, {
+            required mode,
+            required continuousPlayback,
+            required continuousRelatedPlayback,
+            required isCurrent,
+          }) async {
+            final loop = mode == PlaybackMode.listLoop;
+            final selected = currentEpisode(current);
+            if (selected == null ||
+                !isCurrent() ||
+                (!loop &&
+                    (mode != PlaybackMode.continuous || !continuousPlayback))) {
+              return null;
+            }
+            final episode = adjacentPgcEpisode(season, selected, 1, loop: loop);
+            return episode == null ? null : target(current, episode);
+          },
+    );
+  }
+
+  void _selectEpisode(PgcEpisode episode) {
+    final changed = ref
+        .read(pgcControllerProvider(_locator).notifier)
+        .selectEpisode(episode.id);
+    if (changed) widget.onEpisodeChanged?.call(episode);
+  }
 
   Widget _stat(BuildContext context, IconData icon, String label) => Row(
     mainAxisSize: MainAxisSize.min,
@@ -777,7 +932,7 @@ final class _PgcDescription extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 8),
-        SelectionArea(
+        PlaybackSelectionArea(
           child: Text(
             text,
             maxLines: expanded ? null : 2,

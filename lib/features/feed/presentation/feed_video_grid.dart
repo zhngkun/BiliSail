@@ -37,13 +37,14 @@ final class FeedVideoGrid extends ConsumerWidget {
 
   final List<VideoSummary> items;
   final HomeChannel channel;
-  final ValueChanged<VideoSummary> onReject;
+  final void Function(VideoSummary, RecommendationFeedbackTarget) onReject;
   final ValueChanged<VideoId> onUndo;
   final int? previousStartIndex;
 
   Widget _grid(int start, int end, RecommendationReporter? reporter) =>
       SliverResponsiveCardGrid.withColumns(
         itemCount: end - start,
+        identityAt: (offset) => videoCardIdentity(items[start + offset]),
         positionedBuilder: (context, offset, columns) {
           final index = start + offset;
           return _FeedVideoCard(
@@ -98,7 +99,7 @@ final class FeedVideoGrid extends ConsumerWidget {
   }
 }
 
-typedef _FeedbackState = ({bool rejected, bool busy, bool uncertain});
+typedef _FeedbackState = ({RecommendationFeedbackTarget? target, bool busy});
 
 final class _FeedVideoCard extends ConsumerStatefulWidget {
   const _FeedVideoCard({
@@ -117,7 +118,7 @@ final class _FeedVideoCard extends ConsumerStatefulWidget {
   final RecommendationReporter? reporter;
   final int position, row, column;
   final bool recommended;
-  final ValueChanged<VideoSummary> onReject;
+  final void Function(VideoSummary, RecommendationFeedbackTarget) onReject;
   final ValueChanged<VideoId> onUndo;
 
   @override
@@ -131,13 +132,16 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
 
   void _report(RecommendationInteraction interaction) {
     final card = widget.video.recommendationCard;
-    if (card != null) {
-      widget.reporter?.record(
+    final reporter = widget.reporter;
+    if (card != null && reporter != null) {
+      final size = MediaQuery.sizeOf(context);
+      reporter.record(
         card,
         interaction,
         position: widget.position,
         row: widget.row,
         column: widget.column,
+        viewport: (width: size.width.round(), height: size.height.round()),
       );
     }
   }
@@ -242,7 +246,6 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
   Widget build(BuildContext context) {
     final videoRecommendation = widget.recommended && widget.video.id.isValid;
     final standardCover =
-        videoRecommendation &&
         CardCoverScope.ratioOf(context) == CardCoverRatio.standard;
     final visibleRecommendation =
         videoRecommendation && WorkspaceActivity.isActive(context);
@@ -258,7 +261,7 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
         _card = null;
       }
     }
-    var feedback = (rejected: false, busy: false, uncertain: false);
+    _FeedbackState feedback = (target: null, busy: false);
     if (widget.recommended) {
       final controller = ref.watch(feedControllerProvider.notifier);
       feedback = ref.watch(
@@ -268,9 +271,8 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
             current: current,
           );
           return (
-            rejected: state.rejected.contains(widget.video.id),
+            target: state.rejected[widget.video.id]?.target,
             busy: state.rejecting.contains(widget.video.id),
-            uncertain: state.uncertainRestorations.contains(widget.video.id),
           );
         }),
       );
@@ -282,6 +284,8 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
     // Sliver delegates update when a page is appended. Reuse the heavy card
     // only for unchanged immutable data; cache lifetime is the mounted tile,
     // not the entire loaded feed. Inherited theme/activity still reach it.
+    final feedbackTarget = feedback.target;
+    final recommendation = widget.video.recommendationFeedback;
     final child = _card ??= VideoCard(
       key: ValueKey(widget.video.id),
       video: widget.video,
@@ -289,36 +293,44 @@ final class _FeedVideoCardState extends ConsumerState<_FeedVideoCard> {
       onOpenUser: (id) => context.openWorkspaceLink('/user/${id.value}'),
       showRecommendationReason: widget.recommended,
       publishedAt: _publicationTime,
-      feedback: feedback.rejected
+      feedback: feedbackTarget != null
           ? VideoCardFeedback(
+              target: feedbackTarget,
               busy: feedback.busy,
-              onUndo: feedback.uncertain
-                  ? null
-                  : () => widget.onUndo(widget.video.id),
+              onUndo: () => widget.onUndo(widget.video.id),
             )
           : null,
       menu: widget.recommended
           ? VideoCardMenu(
               actions: [
                 VideoCardMenuAction.notInterested,
+                if (recommendation?.supportsUploaderFeedback == true)
+                  VideoCardMenuAction.notInterestedInUploader,
                 if (widget.video.id.isValid) VideoCardMenuAction.watchLater,
               ],
               busy: feedback.busy,
               // Read current callbacks and data, even after a parent update
               // that deliberately reused this card (for example login state).
               onSelected: (action) {
-                if (action == VideoCardMenuAction.notInterested) {
-                  widget.onReject(widget.video);
+                final target = switch (action) {
+                  VideoCardMenuAction.notInterested =>
+                    RecommendationFeedbackTarget.content,
+                  VideoCardMenuAction.notInterestedInUploader =>
+                    RecommendationFeedbackTarget.uploader,
+                  _ => null,
+                };
+                if (target != null) {
+                  widget.onReject(widget.video, target);
                 }
               },
             )
           : null,
     );
-    final card = widget.video.recommendationCard;
     final reporter = widget.reporter;
+    final card = widget.video.recommendationCard;
     if (card == null || !widget.recommended) return child;
     final observe =
-        reporter != null && !feedback.rejected && !reporter.seen(card);
+        reporter != null && feedbackTarget == null && !reporter.seen(card);
     return VisibilityDetector(
       key: ValueKey((this, card)),
       onVisibilityChanged: observe

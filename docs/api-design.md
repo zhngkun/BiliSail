@@ -1,6 +1,10 @@
 # API、鉴权与数据边界
 
-2026-11-28 App 首页推荐、统一扫码登录和推荐上报使用 Android 手机版 9.21.0（build 9210300）。GET `app.bilibili.com/x/v2/feed/index` 发送 `mobi_app=android`、`device=phone`，4:3 请求双列，16:9 请求单列。翻页沿用当前比例与服务端首卡游标，切换比例从新列表开始。详见[手机版推荐封面实测](validation/shared-video-cards.md#android-手机版推荐封面)。
+2026-12-12 接入 [App 登录凭据自动续期](validation/app-session-refresh-2026-12-12.md)。统一会话按 Passport 授权检查结果轮换 App 凭据与 Web Cookie，保留同账号 epoch。仅 Cookie 的旧会话继续沿用原有路径。
+
+2026-12-05 密码登录、短信登录和安全中心二次验证后的授权码交换统一使用 App 推荐的 Android 手机版身份。扫码继续使用专用扫码签名。升级时照常恢复已保存的 Cookie 和 App 凭据，新身份在下次主动使用密码或短信登录时生效。详见[密码／短信登录端点登记](validation/password-sms-app-login-2026-11-15.md#端点登记)。
+
+2026-11-28 App 首页推荐、统一扫码登录和推荐上报使用 Android 手机版 9.21.0（build 9210300）。GET `app.bilibili.com/x/v2/feed/index` 发送 `mobi_app=android`、`device=phone`。`column` 可选 1、2、3、4，自 2026-12-09 起默认使用 4。切换请求列数时从首屏重新加载。切换显示比例时沿用当前列表与服务端首卡游标。详见[手机版推荐封面实测](validation/shared-video-cards.md#android-手机版推荐封面)。
 
 2026-11-24 课程（PUGV）以 Web Cookie 读取 `api.bilibili.com` 的 JSON 接口。`GET /pugv/view/web/season` 接受 `ep_id` 或 `season_id`，返回课程、章节及课时目录；`GET /pugv/player/web/playurl` 使用 `ep_id/cid/qn/fnver/fnval/fourk` 获取可播放的 DASH 音视频分轨。两者无 WBI、CSRF 或客户端翻页，沿用 25 秒总期限、账号 epoch、取消与有界读重试。课时时长以秒计，目录保留不可播项。每一课时的评论用 `oid=课时 ID, type=33`。登录账号沿用原有心跳设置和单次 CSRF POST，课程使用 `type=10, aid, cid, epid, sid`。课程与影视详情分开缓存，本地 SQLite v4 为课时新增可空列。
 
@@ -10,7 +14,7 @@
 
 2026-11-15 PGC 沿用 `GET https://api.bilibili.com/pgc/player/web/playurl` 的 Web Cookie profile、`ep_id/qn/fnver/fnval/fourk/module/voice_balance` 参数、JSON `result`、有界只读重试、总 deadline 和取消／epoch；无新增签名、CSRF 或分页。增加可选 `clip_info_list` 元数据解析：`CLIP_TYPE_OP/ED`、以秒计的 `start/end`，转换为毫秒后检查源时长与正向区间，最多 64 项。未知／非法项和缺失列表不阻塞播放，试看不启用整集跳过数据。官方与空降优先级、精确参考提交及在线样本见[PGC 跳过记录](validation/pgc-skip-segments-2026-11-15.md)。
 
-2026-11-15 密码／短信登录接入 App Passport：RSA 密码、App 短信、极验与安全中心手机号验证，成功后由 SessionRepository 校验并原子保存 Cookie／App token。具体 method、签名、端点和重试边界见[密码／短信 App 登录](validation/password-sms-app-login-2026-11-15.md)。明确的官网登录仍可保存 Web-only 会话，已有会话不自动转换。
+2026-11-15 密码／短信登录接入 App Passport：RSA 密码、App 短信、极验与安全中心手机号验证，成功后由 SessionRepository 校验并原子保存 Cookie／App token。具体 method、签名、端点和重试边界见[密码／短信 App 登录](validation/password-sms-app-login-2026-11-15.md)。仅含 Cookie 的旧会话仍可恢复，见[统一登录](unified-login-design.md)。
 
 同日安全中心 captcha/pre 单独使用无 Cookie／签名及 App buvid 的 Web 注册上下文，并校验 recaptcha_type；实测携带 App buvid 返回第四代注册，不能交给第三代 fullpage。安全中心短信及授权码交换仍使用 App 签名；来源、在线对照及验证见上述记录。
 
@@ -66,7 +70,8 @@
 
 ```text
 lib/src/
-├── transport/          # Dio HTTP、可选 gRPC、WebSocket 传输
+├── grpc/               # App 消息的 HTTP/2 传输、元数据与 Protobuf 编解码
+├── transport/          # Dio HTTP、WebSocket 传输
 ├── endpoints/          # host、path、method、auth、响应格式、重试/能力策略
 ├── auth/               # SessionProvider、Cookie、CSRF、WBI、设备上下文
 ├── clients/            # AuthClient、CatalogClient、PlayerClient、LiveClient 等
@@ -87,20 +92,22 @@ lib/src/
 
 2026-10-31 新增 TV 投屏只读端点：`GET https://api.bilibili.com/x/tv/playurl`，App profile MD5 签名，游客可请求，已有且未过期的 App token 同时用于 `access_key`／`mobile_access_key`，不携带 Web Cookie。`object_id` 为 UGC aid 或 PGC episode ID，`cid` 保留真实内容身份，`playurl_type` 分别为 1／2；`is_proj=1`、`protocol=0`、`fourk=1`，清晰度沿用本地已选值。无分页；单次总预算 25 秒内最多两次只读尝试，取消／账号 epoch 隔离沿用 `ApiRequests`。JSON 仅接受一个完整 `durl` 段，不将 DASH 单轨或试看作为完整投屏成功。设备发现和 SOAP 操作独立于账号 HTTP 通道，写命令不自动重放；详情见 [DLNA 投屏](validation/dlna-casting.md)。
 
+2026-12-08 核对官方 Android 9.22.0 的 DLNA／Nirvana 点播解析后，取流使用 `protocol=1`、`fnver=0`、`fnval=130`、`fourk=1`。点播画质菜单从当前稿件／分集的 `support_formats` 与 `qn_extras` 取得候选，打开菜单时再用同一账号与内容身份按档确认实际返回的完整直链与 `quality`。[投屏遥控与连播](validation/casting-remote-player.md)
+
 2026-11-13 直播投屏复用现有 `LiveClient.getPlayInfo` 和 WBI 请求上下文，按规范房间 ID／开播状态交接，普通设备选择 AVC HLS／FLV 签名地址。声明 B站服务的接收端只接收内容身份与播放／弹幕偏好，自行使用电视账号取流；点播不再要求先取得 TV `durl`。局域网 SOAP 元数据不携带 Cookie、App access／refresh token，不新增账号转换、远端授权或自动写请求重试。
 
 2026-11-14 纠正上述自动取流分流：默认对包括云视听在内的所有设备保留 TV `durl`／直播媒体地址解析。仅用户主动开启“电视弹幕（实验）”且设备声明 B站服务时才跳过直链，不能因发现服务就假定接收端版本／专有取流会话兼容；不新增接口、鉴权转换或自动写请求回退。见[回归修复](validation/casting-compatibility-regression-2026-11-14.md)。
 
 MVP 优先 **Web REST + Web Cookie + 按端点配置 WBI/CSRF**，视频弹幕使用 HTTP 返回的 Protobuf，直播消息使用 WebSocket。收到 Protobuf 字节并不意味着必须使用 gRPC。
 
-App/TV token 按功能独立接入，gRPC 仍延后。App 推荐可使用游客身份；个性化推荐和反馈只使用正常登录取得的 App token。参考项目的 App/TV 参数不能直接与 Web Cookie 登录拼接，缺少 token 不允许提交 App 反馈。
+App/TV token 按功能独立接入。App 推荐可使用游客身份，个性化推荐、反馈与消息 gRPC 只使用正常登录取得的 App token。仅有 Web Cookie 时消息沿用 Web 端点，缺少 token 不允许提交 App 反馈。
 
 | 通道 | MVP 策略 | 原因 |
 | --- | --- | --- |
 | Web REST / JSON | 主通道 | 先完成 Cookie 登录、搜索、详情、播放链路 |
 | HTTP / Protobuf | 点播弹幕必需 | 元信息和分段解码，生成最小 schema |
 | WebSocket / 二进制包 | M3 直播必需，M0 提前验证 | 分离聊天室连接与媒体播放 |
-| gRPC | 延后，缺少 Web 能力时评估 | 多一套 metadata、token、压缩与 schema 维护 |
+| gRPC | App 未读数、私信与部分会话管理 | 固定服务和方法，按账号选择身份，见[接入记录](validation/grpc-messages-and-favorites.md) |
 | App/TV REST | App 推荐及其扫码授权已接入，独立 profile | 游客只读烟测与登录/反馈实测分别记录；其他 App 能力继续按需评估 |
 
 ## 3. 请求契约与流水线
@@ -140,12 +147,14 @@ ApiPage<T> { items, nextCursor, hasMore }
 | 能力/阶段 | 参考端点或方法 | 源码入口 | Flutter 归属及验证点 |
 | --- | --- | --- | --- |
 | 扫码登录 M0/M2 | `/x/passport-login/web/qrcode/generate`、`/poll` | U `Models/Requests/Api/AccountApi.cs` | AuthClient；Web 二维码与 Set-Cookie，取消/过期/确认 |
-| 密码/短信登录（提前实现） | 内嵌 `https://passport.bilibili.com/login`；应用调用 `/x/web-interface/nav` 验证 | U AccountApi、LoginVM、LoginDialog；dart_simple_live Web 登录页 | Platform WebView → 会话控制器；保留 Cookie 作用域、账号校验和安全存储；不在 API 包维护官网表单 POST；见 [登录验证](validation/password-sms-login.md) |
+| 密码/短信登录 | `/x/passport-login/oauth2/login`、`/x/passport-login/login/sms` | PiliPlus 登录协议 | App Passport 返回双凭据，由 SessionRepository 验证账号并安全保存。见[端点登记](validation/password-sms-app-login-2026-11-15.md#端点登记) |
+| App 登录续期 | `passport.bilibili.com/x/passport-login/` 下 GET `oauth2/info`、`timestamp`，POST `oauth2/refresh_token`、`confirm/refresh` | Android 9.22.0 的 BiliAuthService 和 callVerifyToken | Android 手机版签名，JSON，无分页，读最多两次，写单次。见[端点登记](validation/app-session-refresh-2026-12-12.md#端点登记) |
 | 统一 Web/App 扫码登录 | `passport.bilibili.com` POST `/x/passport-tv-login/qrcode/auth_code`、`/poll` | [扫码端点和 Android 密钥配对](https://github.com/Goooler/bilibili-API-collect/blob/c8bb8c9df0992e0db9e2ba2f26b3ec45e96795db/docs/login/login_action/QR.md#appkey-可用列表) | 申请与轮询均用手机版扫码签名和同一 buvid。确认后校验 token 的 MID 与 Web Cookie 的 nav 身份，一起保存。 |
 | 会话与 WBI M0/M2 | `/x/web-interface/nav`、cookie info/refresh/confirm | K `BiliKernel.Abstractions/Bili/BiliApis.cs`、Core Authenticator；U AccountApi | SessionStore；刷新要取得所需 refresh 数据，缺失则重新登录 |
 | 推荐 | Web `/x/web-interface/index/top/feed/rcmd`；桌面端 `/x/web-interface/wbi/index/top/feed/rcmd`；App `app.bilibili.com` GET `/x/v2/feed/index` | K VideoDiscoveryClient；PiliPlus `lib/http/video.dart`、[PR #3463](https://github.com/bggRGjQaUbCoE/PiliPlus/pull/3463) | Web/桌面端为 `api.bilibili.com` GET、可选 Web Cookie、WBI 签名；桌面端 `plat=1`、`feed_version=V1`、`ps=30`、`fresh_type=0/3/4`，从 0 开始的独立采样序号；App 签名、稳定 buvid、可选 access_key，idx 从 0 开始、首请求 pull=true；25 秒总 deadline、读最多三次、2 MiB/100 卡片、双空页预算；失败页显式重试复用采样序号，不重放反馈写入 |
 | App 推荐反馈/撤销 | `app.bilibili.com` GET `/x/feed/dislike`、`/x/feed/dislike/cancel` | PiliPlus `lib/http/video.dart`、`video_popup_menu.dart` | token 必需；使用服务端 three_point_v2 的 reason_id/feedback_id，撤销携带 aid/goto；虽为 GET，仍按单次写入处理，未知结果不重放 |
-| 热门/排行 | `/x/web-interface/popular`、`popular/series/list`、`popular/series/one`、`popular/precious`、`ranking/v2` | 官网热门脚本；PiliPlus VideoHttp；U RankAPI；K VideoDiscoveryClient | Web 综合热门分页、每周期数选择、入站及榜单单份列表；不混用 App gRPC 或旧 newlist 分区，见[协议记录](validation/popular-tabs.md) |
+| 热门/排行 | `/x/web-interface/popular`、`popular/series/list`、`popular/series/one`、`popular/precious`、`ranking/v2` | 官网热门脚本；PiliPlus VideoHttp；U RankAPI；K VideoDiscoveryClient | Web 综合热门分页、每周期数选择、入站及榜单单份列表；榜单目录使用官网 `popular_page_sort`，见[协议记录](validation/popular-tabs.md) |
+| 首页视频分区 | `/x/kv-frontend/namespace/data`、`/x/web-interface/region/feed/rcmd` | 官网频道配置和频道页脚本 | 按 `channel_list.sort` 读取一级视频分区，内容按 `tid` 分批加载推荐流。见[分区端点与验证](validation/api-endpoints.md#首页分区目录与推荐流) |
 | 搜索 M2 | `/x/web-interface/wbi/search/type`、`/all/v2` | K `Services/Services.Search/Core/SearchClient.cs` | SearchClient；WBI、Cookie、排序及分页 |
 | 视频详情 M0/M2 | `/x/web-interface/view/detail`、`GetVideoPageDetailWithRestAsync` | K `Services/Services.Media/Core/PlayerClient.cs` | VideoRepository；bvid/aid 解析、cid、分 P、合集 |
 | 消息评论定位 | `GET https://api.bilibili.com/x/v2/reply/jump`，`oid/type/rpid`；再按返回 `rt_num` 直接读取 `/x/v2/reply/reply` | PiliPlus `DetailList(root,rpid)` 的交互职责、官方 Web 只读样本（独立实现） | 可选 Web Cookie，无 WBI／CSRF；两次逻辑读取共享 15 秒总期限与账号／epoch；有界读重试，无扫描或 500 条定位限制，见 [消息定位](validation/message-content-navigation-2026-11-14.md) |
@@ -166,8 +175,9 @@ ApiPage<T> { items, nextCursor, hasMore }
 | 直播 SC M3 | `/av/v1/SuperChat/getMessageList` | U `LiveRoomAPI.RoomSuperChat` | Web GET、Cookie 可选、无签名；LiveRepository 读取快照，20 秒有界刷新与本地过期清理 |
 | 直播在看人数 M3 | `/xlive/general-interface/v1/rank/getOnlineGoldRank` | GitHub qydysky/biliApi + 本机游客响应 | Web GET、Cookie 可选、无签名；独立精确 `onlineNum` 快照、20 秒可见页面刷新；不从人气或累计看过补值，见 [人数精度](validation/live-viewer-precision.md) |
 | UP 空间直播入口 M3 | `/room/v1/Room/getRoomInfoOld` | U `LiveRoomAPI` / `UserInfoPage` | Web GET、Cookie 可选、无签名；以 `mid` 独立查询 `roomStatus`／`roomid`／`liveStatus`，见 [入口验证](validation/profile-live-entry.md) |
-| 收藏/稍后再看 M3 | `/x/v3/fav/resource/list`、`/x/v2/history/toview` | K `Services/Services.User/FavoriteService.cs`、Core/MyClient、Core/ViewLaterClient | LibraryRepository；账号隔离、分页、删除操作反馈 |
-| 历史/进度 M2/M3 | `/x/v2/history/report`、GetHistory 类接口 | K `Services/Services.User/Core/ViewHistoryClient.cs`、PlayerClient | 本地续播 M2；云读取/上报 M3，先核验 Web 或独立 App 通道 |
+| 收藏/稍后再看 M3 | `/x/v3/fav/folder/*`、`/x/v3/fav/resource/list`、`/x/v2/history/toview` | PiliPlus FavHttp、K FavoriteService | Web Cookie，账号隔离、分页、删除操作反馈，见[收藏夹登记](validation/favorites-tabs.md) |
+| 稍后再看批量清理 | `api.bilibili.com/x/v2/history/toview/clear` | PiliPlus `lib/http/user.dart` 的 `toViewClear`，见[稍后再看队列](validation/watch-later-queue.md) | Web POST 表单，Cookie 和 CSRF，无 WBI、无分页。清空全部省略 `clean_type`，仅清理已看完传 `clean_type=2`。确认后单次提交，JSON 的 `code=0` 表示成功，结果不明不自动重试。 |
+| 历史/进度 M2/M3 | `/x/v2/history/report`、`/x/click-interface/web/heartbeat` | K `Services/Services.User/Core/ViewHistoryClient.cs`、PlayerClient；[客户端观看历史](#客户端观看历史与播放心跳) | 本地优先续播，按设置选择云端写入接口 |
 | 评论 M3 | CommentClient 中的读取及写入方法 | K `Services/Services.Comment/Core/CommentClient.cs` | CommentRepository；root/rpid、游标，先读后写 |
 | 评论发送扩展 | Web `mention/search`、`upload_bfs`、`reply/add` | PiliPlus 指定提交的发布页与 HTTP 字段 | 共享 CommentsController；@映射、图片 multipart 单次上传、显式同步动态，见 [协议与验证](validation/comment-composer-2026-10-31.md) |
 | 动态/用户 M3 | MomentClient、MyClient、RelationshipService | K Services.Moment、Services.User | 各模块单独登记可用协议，MVP 不承诺完整 gRPC 迁移 |
@@ -175,7 +185,7 @@ ApiPage<T> { items, nextCursor, hasMore }
 | 应用内话题页 | Web `/x/topic/web/details/top`、`/x/polymer/web-dynamic/v1/feed/topic`、`/x/topic/web/details/fold` | PiliPlus 同一固定提交的话题页、HTTP 端点与模型 | 简介使用 `app.bilibili.com` 的单路径白名单，动态／折叠使用 `api.bilibili.com`；Cookie JSON 只读、服务端排序／游标、500 条上限及会话隔离，见[话题协议登记](validation/dynamic-topics-and-text-2026-11-09.md) |
 | 动态发布与话题操作 | Web `topic/pub/search`、`upload_bfs`、`create/dyn`、`topic/fav/sub/*`、`topic/report` | PiliPlus 同一固定提交的发布／话题页面及官方 H5 举报脚本 | 具体 host/path 白名单；文字／图片／话题草稿、显式单次写、结果不明锁定与账号隔离，见[协议和验证](validation/dynamic-publishing-and-topic-page-2026-11-10.md) |
 | 动态分享/评论/点赞（提前实现） | Web `/x/dynamic/feed/dyn/thumb`、`/x/dynamic/feed/create/dyn`，复用 `/x/v2/reply/*` | U DynamicAPI / 动态详情；K MomentAdapter / CommentTargetType；官网动态 Web 脚本 | 独立 DynamicRepository、共用 CommentsRepository；按 basic 评论身份隔离，JSON query CSRF 单次写，见 [动态交互登记](validation/dynamic-interactions.md) |
-| 账号摘要与消息（提前实现） | `/x/web-interface/nav/stat`、`/x/msgfeed/*`、VC 会话/私信、`/x/sys-msg/query_user_notify` | U HomePage、MessageApi；K MessageService、MyClient | AccountClient/MessageClient；Web Cookie、十进制游标、CSRF 单次写、账号隔离；见 [实测登记](validation/account-messages.md) |
+| 账号摘要与消息（提前实现） | `/x/web-interface/nav/stat`、`/x/msgfeed/*`、App IM 或 Web VC、`/x/sys-msg/query_notify_list` | PiliPlus ImGrpc、MsgHttp，U HomePage、MessageApi | 分协议游标、单次写、账号隔离，见[消息端点登记](validation/grpc-messages-and-favorites.md) |
 | PGC M4 | GetPgcPageDetailAsync / GetPgcPlayDetailAsync | K PlayerClient、PgcClient | PgcRepository；season/episode、权益和区域结果 |
 
 每个实际接入的端点必须记录：host/method、参数、profile、鉴权/签名、脱敏响应 fixture、最后验证期期、失败码、降级策略。文件名中出现 Web 或 BiliApis 常量存在都不足以证明某种登录态能使用它。
@@ -190,7 +200,7 @@ ApiPage<T> { items, nextCursor, hasMore }
 
 2026-11-12 自有收藏夹内视频支持确认后取消收藏，使用 `/x/v3/fav/resource/batch-deal`，仅移除当前夹；自建收藏夹支持通过 `/x/v3/fav/folder/del` 删除。两者沿用 Web Cookie/CSRF 单次写入，重新校验拥有者，结果不明需刷新核对；端点参数、PiliPlus 固定来源和验证边界见 [收藏管理](validation/favorite-management-2026-11-12.md)。
 
-推荐与稍后再看的视频卡标题菜单分别接入 Web POST `/x/web-interface/feedback/dislike`（内容不感兴趣，`reason_id=1`）与 `/x/v2/history/toview/del`（按 `aid` 删除），添加沿用 `/x/v2/history/toview/add`。反馈使用本次推荐响应的内容身份和 `track_id`，没有对应上下文时明确提示不可反馈。推荐反馈成功保留原卡片位置并显示遮罩，用户可显式调用 `/x/web-interface/feedback/dislike/cancel`，携带原成功反馈上下文；撤销确认成功才恢复卡片。稍后再看删除成功才移除卡片。四项操作只由明确点击触发，沿用 Cookie/CSRF、账号 scope/session epoch、取消与单次写入，未知结果不重放。端点参数、来源及实际验证边界见 [视频卡操作菜单](validation/video-card-menus.md)。
+Web／桌面端推荐使用 `api.bilibili.com` POST `/x/web-interface/feedback/dislike`，内容不感兴趣使用 `reason_id=1`，不想看此 UP 主使用 `reason_id=4`，并携带响应里的视频身份、作者 `mid` 和 `track_id`。用户可调用 `/x/web-interface/feedback/dislike/cancel` 撤销，沿用原成功反馈的字段和原因。App 来源按卡片返回的 `dislike` 原因提交。推荐反馈成功后显示应用提示及原位遮罩，撤销确认成功后恢复卡片。稍后再看沿用 `/x/v2/history/toview/add` 和 `/x/v2/history/toview/del`，删除成功才移除卡片。Web 写入沿用 Cookie/CSRF 表单、JSON 响应、账号 scope/session epoch 和取消；无需 WBI 或分页，未知结果不自动重试。端点参数、来源及实际验证边界见 [视频卡操作菜单](validation/video-card-menus.md)。
 
 视频播放页合集标题接入订阅状态与显式订阅/取消，按当前视频 `aid`／`bvid` 读取 `/x/web-interface/archive/relation` 的布尔字段 `season_fav`，不扫描账号收藏列表；写操作仍为 `/x/v3/fav/season/fav`、`/x/v3/fav/season/unfav` 单次 POST。合集详情的公开响应没有 `fav_state`，但这不能证明其他接口没有订阅状态，官网关系接口与按钮逻辑的核对依据见 [合集订阅按钮](validation/collection-subscription.md)。已关注 UP 菜单增加设置分组，读取 `/x/relation/tags`、`/x/relation/tag/user`，保存至 `/x/relation/tags/addUsers`；见 [关注用户分组](validation/follow-groups.md)。两者沿用 Web Cookie/CSRF、取消与账号 scope/session epoch 隔离，真实账号写入待用户验收。
 
@@ -212,6 +222,7 @@ ApiPage<T> { items, nextCursor, hasMore }
 | 专栏互动状态 | GET `/x/article/viewinfo` | CV 号 `id`、`mobi_app=pc`、`from=web`、`gaia_source=main_web`，WBI 签名；独立加载，个人点赞、收藏状态与公共计数分别读取 |
 | 旧专栏收藏／取消 | POST `/x/article/favorites/add`、`/x/article/favorites/del` | 表单 `id`、`csrf`，无 WBI |
 | 图文作品收藏／取消 | POST `/x/community/cosmo/interface/simple_action` | 查询 CSRF，JSON `entity.object_id_str` 为 opus ID、`entity.type.biz=2`、`action=3/4`，无 WBI |
+| 专栏阅读历史 | POST `/x/v2/history/report` | Web Cookie 与表单 `csrf`，`aid` 为篇目 CV 号，`type=5`。无 WBI、App 签名或分页，按 JSON 业务码判断结果，失败不重试 |
 
 2026-11-22 补充专栏迁移和历史文集身份。CV 地址的匿名 HEAD 没有返回有效作品地址时，读取 `/x/article/view`。校验返回的 CV 身份后，若 `opus.opus_id` 有效，使用它读取完整的新版正文，沿用同一 Web 会话、取消信号和总时限。新版端点明确回退至刚读取的 CV 时，复用该响应。集合历史的 `history.oid` 是文集号，`history.cid` 是阅读篇目的 CV 号，删除键继续使用根 `kid`。历史和搜索共用该字段解析。
 
@@ -235,7 +246,7 @@ ApiPage<T> { items, nextCursor, hasMore }
 
 ## 5. 会话与凭据
 
-普通视频云端进度使用 Web GET `/x/player/wbi/v2`；2026-11-09 修复影视续播，PGC 改读 GET `/pgc/view/web/season` 的 `user_status.progress`（`last_ep_id` 十进制 ID，`last_time` 秒），仅恢复匹配剧集的位置。两类点播继续 POST `/x/click-interface/web/heartbeat`：本地优先、云端仅在本地缺失时补充，上报使用已有 Web Cookie/CSRF，单次写入不重放，不使用参考实现的 App 签名。字段单位、容量、取消和验证边界见 [云端播放进度](validation/cloud-playback-progress.md)和[番剧续播修复](validation/pgc-resume-2026-11-09.md)。上表 `/x/v2/history/report` 保留参考源码定位，不是本项目的 Web 上报端点。
+普通视频云端进度使用 Web GET `/x/player/wbi/v2`；2026-11-09 修复影视续播，PGC 改读 GET `/pgc/view/web/season` 的 `user_status.progress`（`last_ep_id` 十进制 ID，`last_time` 秒），仅恢复匹配剧集的位置。两类点播均优先使用本地续播位置，仅在本地缺失时读取云端。进度通过[客户端或网页接口](#客户端观看历史与播放心跳)单次写入。字段单位、容量、取消和验证边界见[云端播放进度](validation/cloud-playback-progress.md)和[番剧续播修复](validation/pgc-resume-2026-11-09.md)。
 
 观看历史页面另由 `WatchHistoryClient` / `ApiLibraryRepository` 读取 Web Cookie GET `/x/web-interface/history/cursor`，使用服务端三字段游标分页，以视频详情补齐统计并显示观看日期。卡片菜单用 POST `/x/v2/history/delete` 按原始 `history.business + "_" + kid` 删除记录；顶部清空按钮经确认后用 POST `/x/v2/history/clear` 清空当前账号全部云端历史。两项写入均为 Web Cookie/CSRF 表单、JSON 响应，无 WBI/分页，单次提交不自动重试。该列表和写操作不改本地续播记录；端点、容量、来源和验证边界见 [云端观看历史](validation/cloud-watch-history.md)。
 
@@ -247,9 +258,9 @@ SC 快照 `time` 可为 `ts` 时刻的剩余秒数，实时事件的 `time` 通�
 stateDiagram-v2
   [*] --> Guest
   Guest --> CreatingQr: 用户获取二维码
-  Guest --> WaitingWeb: 用户打开内嵌官网登录页
-  WaitingWeb --> Validating: 官网完成登录并取得可用 Cookie
-  WaitingWeb --> Guest: 关闭或超时
+  Guest --> Passport: 用户选择密码或短信登录
+  Passport --> Validating: 完成所需验证并取得双凭据
+  Passport --> Guest: 关闭或超时
   CreatingQr --> WaitingScan: 获取成功
   WaitingScan --> WaitingConfirm: 已扫描
   WaitingConfirm --> Validating: 已确认
@@ -272,7 +283,7 @@ QR 轮询按服务端状态和间隔执行，只有一个活跃轮询；关闭�
 
 Cookie 由 domain/path/secure/expiry 规则的 CookieStore 维护，持久化整个必要的作用域信息，不能只保存 `name=value` 字符串。接收 Set-Cookie 时检查来源域，限制跳转后的凭据发送；账号 Cookie 不发送到任意 CDN、字幕外链或外部浏览器。
 
-会话刷新使用单飞：同一账号并发请求共享一次刷新，成功后仅按策略重放可安全重试的读请求。禁止每个 401 单独刷新；Bilibili 的业务码也可能表示失效，应经端点映射识别。密码／短信及验证码由内嵌官网完成，应用不持有表单字段、不保存密码、不自动提交登录写请求；只导入适用于 API 根路径的 Cookie，经 nav 校验后安全保存。账号验证有 25 秒 deadline，网页登录等待最多 10 分钟；网页等待允许用户切换应用查看短信，返回前暂停 Cookie 提取。协议与平台边界见 [登录验证](validation/password-sms-login.md)。
+同一账号的并发检查共享一次刷新。触发检查的业务请求直接返回原结果，不自动重放。Passport 授权检查返回 61000 时停用对应 App 凭据，独立有效的 Web 登录继续保留。密码与短信登录按需完成极验及绑定手机号二次验证。登录流程中的 WebView 仅用于验证码，不导入网页 Cookie。应用不保存密码，不自动重放登录或短信发送请求。详见[密码／短信 App 登录](validation/password-sms-app-login-2026-11-15.md)。
 
 退出流程：递增 epoch → 取消账号请求/QR/WS/上报 → 停止依赖该账号的播放和下载 → 清理内存凭据与安全存储 → 清理私有缓存 → 进入 guest。离线文件单独询问用户是否删除，不能让普通退出自动破坏文件。
 
@@ -291,7 +302,7 @@ Cookie 由 domain/path/secure/expiry 规则的 CookieStore 维护，持久化整
 | 情况 | 行为 |
 | --- | --- |
 | 取消、旧 epoch、旧 query | 停止，不 toast，不重试，不写缓存 |
-| 网络断开/超时/部分 5xx | 对读请求最多额外 2 次，指数退避+抖动；每次网络尝试最多 2 秒，且不超过剩余总 deadline |
+| 网络断开/超时/部分 5xx | 对读请求最多额外 2 次，指数退避加抖动。三次尝试分别最多 2、4、8 秒，且各自受剩余总时限约束 |
 | UGC playurl 缺少可用媒体，或未分类业务错误 | 投稿主播放支持 DASH 和完整的单条 `durl`。缺少可用媒体时核对权益后仅重试 `unavailable`，与网络重试、WBI 重签共用最多 3 次 playurl 请求和同一 deadline。[播放地址重试](validation/playurl-unavailable-retry-2026-11-05.md) |
 | 限流或风控 | 停止自动重试，遵守 Retry-After 或冷却；向用户显示可恢复状态 |
 | 认证失效 | 单飞刷新或重新登录；不循环切换 Web/App/TV |
@@ -300,9 +311,13 @@ Cookie 由 domain/path/secure/expiry 规则的 CookieStore 维护，持久化整
 | 支持的端点兼容性故障 | 仅对预先登记、同权限语义的读接口降级一次，记录所用来源 |
 | 点赞/投币/收藏/发送等写操作超时 | 不自动重放；查询服务端状态后反馈或允许用户明确重试 |
 
+2026-11-30 起，设置目标状态或按固定 ID 移除的操作在请求结束后支持用户重新提交。推荐反馈与撤销、视频点赞和收藏、专栏收藏、收藏列表移除与取消订阅、评论点赞／置顶／删除、动态删除、单条历史删除保留最后一次确认的状态。投币结果未知时，投币入口先回读币数。清空历史未知时，只限制再次清空，刷新后恢复。普通视频和番剧弹幕草稿在用户核对后恢复发送入口，分享至私信按收件人核对后才可再次发送。每次写入由明确操作触发。
+
+普通视频投币优先使用同账号未过期且未作废的 App 授权，单次表单 POST `app.bilibili.com/x/v2/view/coin/add`，沿用 Android 手机端 App profile 签名，发送 `aid/multiply/select_like/access_key`，JSON `code=0` 确认成功。沿用账号 epoch、取消及 25 秒总期限，不携带 Web Cookie 或 CSRF。仅有 Web 授权时在发送前选择现有 Web 端点与应用内验证。App 写入失败不会触发第二条投币请求。已投状态读取及协议对照见[视频互动](validation/ui-controls.md#新增-web-互动端点)。
+
 端点降级在 Repository/能力策略层可见，不能 `catch (Exception)` 后依次遍历全部 API。网络请求去重只合并相同账号、端点和参数的在途只读请求，不跨账号缓存响应。
 
-2026-10-31 统一只读 HTTP 管线增加独立的 2 秒单次超时，覆盖常规 Web、WBI（含共享 key 获取）、App 推荐和已接入该管线的公开读取。计时覆盖连接至完整响应正文，超时先取消本次底层请求，再按既有退避规则重试；每次使用独立取消信号，不能取消整个调用而阻止后续尝试。应用 `ApiRequests` 的 25 秒总预算及常规最多 3 次尝试保持不变，前置读取与退避都计入同一预算；直接使用 API 包时沿用调用者 deadline／包默认总预算。分镜单次、高能／投屏两次等端点限制继续生效。表单／JSON／图片上传，以及不感兴趣反馈、消息已读回执等有副作用的 GET 保持原超时与单次提交，不适用只读 2 秒策略。原生播放器、下载传输和独立外部 HTTP 客户端不属于此管线。
+只读 HTTP 管线覆盖常规 Web、WBI（含共享 key 获取）、App 推荐和已接入该管线的公开读取。2026-11-30 起，第一次尝试保留 2 秒上限，第二、第三次分别提高到 4、8 秒，计时覆盖连接至完整响应正文。每次尝试使用独立的取消信号，超时取消该次请求后按既有退避规则继续。应用 `ApiRequests` 的总预算仍为 25 秒，前置读取、各次尝试和退避都计入其中。直接使用 API 包时，调用者提供的时限或包默认总预算同样可以缩短单次尝试。分镜最多一次，高能和投屏最多两次。表单、JSON、图片上传以及有副作用的 GET 沿用各自的超时和单次提交。原生播放器、下载传输和独立外部 HTTP 客户端使用各自的传输策略。
 
 2026-11-05 UGC `GET /x/player/wbi/playurl` 增加内容不可用恢复：每次 `getPlayInfo`／`getVideoPreviewInfo` 固定 deadline 和 account epoch，网络失败、指定 5xx、WBI `-403` 重签与内容缺失共用 3 次 playurl 请求额度，不将内外重试相乘。失败时懒读取一次视频权益并仅在本次操作内复用；充电／付费未授权、完整播放的试看、明确的权限／认证／删除／风控及协议错误不触发新增重试。悬停仍只要求视频轨，下载复用相同 UGC 解析入口；PGC、直播与原生播放器不变。
 
@@ -312,7 +327,7 @@ JSON 解析容忍新增可选字段；关键 ID、枚举和格式缺失时形成
 
 Protobuf 只引入所需消息及传递依赖，记录源提交、生成器版本、生成命令；生成物不得手改。Schema 或映射修改应带来自脱敏真实响应的回归 fixture。
 
-未来 gRPC 应使用经过验证的客户端/编解码实现，校验完整的 5 字节消息前缀、32 位长度、压缩标志、状态和 trailers；测试超过 255 字节、分段和损坏消息。参考 `BiliHttpClient.CreateRequest` 的单字节长度写法不能直接迁移。
+消息 gRPC 使用 `http2` 和独立的 Protobuf 字段编解码，校验完整的 5 字节消息前缀、32 位长度、压缩标志、状态和 trailers。超过 255 字节、分段和损坏消息的测试及限制见[消息传输验证](validation/grpc-messages-and-favorites.md)。
 
 直播包解析必须限制单包长度、解压后体积、递归层级和队列大小；使用 WebSocket 库的完整 message 语义并在其内按协议长度继续拆包，不将一个回调等同于一个 Bilibili 消息。详见 [直播设计](playback-and-danmaku.md#6-直播媒体与消息)。
 
@@ -334,13 +349,29 @@ Protobuf 只引入所需消息及传递依赖，记录源提交、生成器版�
 
 ## 视频卡 4:3 封面
 
-共享视频卡按当前比例从列表选图。16:9 使用普通封面。4:3 优先使用该条目的有效 4:3 地址，缺失时直接加载普通封面，等比放大或缩小并居中裁切至 4:3。卡片无需额外的封面元数据请求。
+共享视频卡默认按当前比例从列表选图。16:9 使用普通封面。4:3 优先使用该条目的有效 4:3 地址，缺失时直接加载普通封面，等比放大或缩小并居中裁切至 4:3。
 
 - 稍后再看和热门四个子栏目从视频条目读取 `cover43`，普通封面取 `pic`。稍后再看的「全部」和「未看完」共用同一份列表，进入播放队列时保留两个封面地址。
 - Web 和桌面推荐优先读取 `cover43`，其次读取 `pic_4_3`，普通封面取 `pic`。服务端可以在两个字段返回同一地址。
-- Android 手机版 App 推荐在 4:3 下请求双列（`column=2`），优先读取显式 `cover43`，普通双列小卡 `small_cover_v2` 可以直接使用响应的 `cover`。16:9 请求单列（`column=1`）并使用该次响应的 `cover`。
+- Android 手机版 App 推荐直接使用推荐响应中的封面。4:3 优先读取有效的 `cover43`，其余情况使用 `cover`。设置中的请求列数决定服务端返回的卡片版式，本地封面比例决定显示尺寸。2026-12-06 移除 App 推荐宽封面批量补查。
 
 各栏目直接返回 4:3 地址的覆盖率见[稍后再看与热门的列表实测](validation/shared-video-cards.md#稍后再看与热门的列表封面)。
+
+## 客户端观看历史与播放心跳
+
+「设置 → 播放 → 进度上报接口」可选择自动、客户端或网页端。自动模式按打开视频时的来源选择接口。带当前账号 App 身份的推荐卡片使用客户端，其他来源和仅有 Web 登录的 App 推荐使用网页端。选定客户端后，普通视频和影视使用当前账号 App 凭据，课程和缺少稿件 ID 的内容沿用网页端。切换推荐设置后，已打开视频仍以打开时的来源决定自动上报接口。新设置保存在 `preferences.v1`，缺失或非法值使用自动。
+
+| 用途 | HTTPS POST，`api.bilibili.com` | 鉴权和表单 |
+| --- | --- | --- |
+| 客户端历史写入 | `/x/v2/history/report` | Android 手机签名及当前账号 `access_key`。`aid/cid/type`，剧集附 `epid/sid`，`duration/progress/device_ts/start_ts` 为秒，完成时 `progress=-1`，附 `source/scene` |
+| 网页端历史写入 | `/x/click-interface/web/heartbeat` | Web Cookie/CSRF，`played_time` 为秒，完成时为 `-1`，保留已绑定的推荐来源字段 |
+| App 推荐播放统计 | `/x/report/heartbeat/mobile` | Android 手机签名与卡片对应的账号、设备和 track ID，用于独立于历史写入的播放统计 |
+
+历史写入解析 JSON 业务码，继续沿用串行队列、账号 epoch、取消与 25 秒期限。每次观察使用一个历史接口，写入失败不自动改走另一个接口。播放心跳的失败不改变相应历史写入的结果。客户端历史字段参考[Android 客户端观看上报分析](https://github.com/Hikari0618/bilibili-client-research/blob/main/docs/watch-report.md#41-观看历史--进度post-xv2historyreport)。
+
+移动心跳表单和 Pegasus 事件字段核对自官方 Android 9.22.0 的 `HeartbeatParams`、`ReportContext` 和卡片事件实现。定向测试使用本地传输替身。
+
+同一次观看的心跳共享 session 和开始时间。`played_time` 累计播放经过的秒数，`actual_played_time` 按当时的倍速折算。暂停另计，缓冲和拖动期间停止累计观看时长。`last_play_progress_time` 和 `max_play_progress_time` 分别记录当前位置与最高位置。移动心跳发送失败即消费该次观察，后续播放产生新的观察。
 
 ## 首页推荐卡片曝光与点击
 
@@ -349,14 +380,20 @@ Protobuf 只引入所需消息及传递依赖，记录源提交、生成器版�
 | 推荐来源 | HTTPS POST | 事件与身份 |
 | --- | --- | --- |
 | Web、桌面端 / PC | `data.bilibili.com/v2/log/web?content_type=pbrequest&logid=021436&disable_compression=true` | 官网 reporter-pb 的二进制请求。曝光合并为 `333.1007.tianma.feed-card.show` 的 `showlist`，每次点击保留独立的 `333.1007.tianma.feed-card.click`。沿用卡片的内容 ID、CID、track_id、对应来源的 feed_version 和 fresh_type，记录实际展示位置。Web 设备标识和用户 ID 取自适用于目标域的 Cookie。 |
-| App | `dataflow.biliapi.com/log/pbmobile/unrealtime?android` | 曝光为 `tm.recommend.feed-card.0.show`，点击为 `tm.recommend.main-card.0.click`。Neuron 的 RDIO 帧头和 AppEvent 均使用手机版 appId 1、平台 3 与相同 build。事件携带推荐设备 buvid、可用的 MID、相应 track ID 和原始响应内序号。 |
+| App | `dataflow.biliapi.com/log/pbmobile/unrealtime?android` | 曝光为 `tm.recommend.feed-card.0.show`，点击为 `tm.recommend.main-card.0.click`。Neuron 的 RDIO 帧头和 AppEvent 均使用手机版 appId 1、平台 3 与相同 build。事件携带推荐设备 buvid、可用的 MID、相应 track ID 和原始响应内序号。两类事件均携带响应版式（`column=1/3` 对应 `style=3`，`column=2/4` 对应 `style=2`）、可用的卡片关联 ID、素材 ID 和推荐理由。响应无有效版式时使用请求值。曝光记录当时窗口的逻辑宽高，点击记录卡片标题和服务端返回的 UP 主、分区等字段。 |
 
 两种 POST 都只发送一次，超时上限 3 秒。账号凭据不随请求转发。应用前台、推荐页可见且卡片可见面积达到一半时计一次曝光。点击早于可见性采样时同时记曝光。同一响应的卡片滚回或在刷新后保留时沿用曝光记录。点击、悬停预览和卡片菜单各自独立。
 
-发送器在 300 毫秒窗口内合批，一次只发送一批，内存中最多等待 32 条事件。队列已满时优先保留新点击，失败的批次直接释放。关闭开关、切换来源或 App 推荐身份会清理等待队列并取消在途请求。账号切换沿用会话取消与 epoch 校验。
+发送器在 300 毫秒窗口内合批，一次只发送一批，内存中最多等待 32 条事件。队列已满时优先保留新点击，失败的批次直接释放。关闭开关、切换来源、App 推荐身份或请求列数时会清理等待队列并取消在途请求。账号切换沿用会话取消与 epoch 校验。
 
 网页字段与消息结构核对自[首页推荐脚本](https://s1.hdslb.com/bfs/static/shanks/laputa-home/assets/index-a5f8e5ab.js)和[官方 reporter-pb](https://s1.hdslb.com/bfs/seed/jinkela/short/reporter-pb/index.js)。移动端参考[官方下载中心](https://app.bilibili.com/)的 Android 9.21.0（9210200）中 Pegasus、Neuron RemotePoster 和 InfocProto。协议测试通过传输替身解码请求，覆盖批量、位置归因、失败单次发送与取消。线上入库与推荐排序效果未验证。
 
 ## 精选视频流
 
 桌面精选使用 Web Cookie 和 WBI 签名，移动端 Story 使用 App 签名，可复用与当前账号匹配的 App 授权。两端分别使用 fresh_idx 和 display_id 计数，应用层在请求成功后推进批号。接口参数、种子字段、返回卡片结构和样本记录见[精选视频流调研与接入](ui-redesign/featured-video-feed-2026-11-28.md)。
+
+2026-12-10 对照[官网下载包](https://app.bilibili.com/)的 Windows 1.21.1.5306 和 Android 9.23.0（9230300）更新以下请求。11 月调研中的旧路径和游客样本仅供历史对照。
+
+- 桌面精选使用 `GET https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd`。保留 `CLIENT_SELECTED`、`ps=10`、`plat=1`、`web_location=bilibili-electron` 和首次／刷新／续批的 `fresh_type=0/3/4`。参考渲染包 `index.1f1d2768.js` 的 Selected 调用。桌面首页和精选均不查询或上报微信安装状态。
+- 移动端使用 `GET https://app.bilibili.com/x/v2/feed/index/story`。新流首批 `pull=1`，后续 `pull=0`。当前没有固定正在播放的卡片再刷新的操作，均发 `contain=false`。首批附 `from/from_spmid/spmid`，`goto` 在续批置空，`request_from` 和 `story_param` 随入口保留。参考 `StoryBiliAppService.getStoryList`、`StoryVideoFragment`、`StoryShortcutFragment`、`cun2`、`pvp2` 和 Pegasus 首页卡片跳转。
+- 无种子的精选根页按官方无种子快捷入口映射到 `main.switch-mode.story.0`。有种子的上下滑页使用 `main.ugc-video-detail-vertical.0.0`。普通视频菜单的来源页为 `main.ugc-video-detail.0.0`，与根页一样使用默认 `from=6`。首页 Story 卡默认 `from=7`、`from_spmid=tm.recommend.0.0`，优先采用匹配稿件的跳转信息。卡片上下文仅保存在按视频和账号会话隔离的内存注册表，导航地址只带引用。普通视频菜单进入时不沿用首页卡片的 Story 专属参数。

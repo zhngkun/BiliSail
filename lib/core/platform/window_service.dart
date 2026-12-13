@@ -86,6 +86,10 @@ class WindowService {
   static const _applicationExitChannel = MethodChannel(
     'bilisail/application_exit',
   );
+
+  static Future<void> finishAndroidTask() =>
+      _applicationExitChannel.invokeMethod<void>('finishTask');
+
   static final _backServices = <int, WindowService>{};
   static int _nextGeometryOwner = 0;
   static const _geometryTimeout = Duration(seconds: 2);
@@ -503,6 +507,7 @@ class WindowService {
   Future<void> updateDisplaySize(
     Size logicalDisplaySize, {
     AppOrientationPreference orientation = AppOrientationPreference.automatic,
+    bool compactPortrait = true,
     Size? logicalWindowSize,
   }) {
     _orientationPreference = orientation;
@@ -511,7 +516,10 @@ class WindowService {
       _desktopDisplaySize = logicalDisplaySize;
       return _applyDesktopOrientation();
     }
-    _browsePortrait = WindowSizePolicy.compactDisplay(logicalDisplaySize);
+    // A 1080p television may have a 540 dp short side. Automatic mode
+    // should leave that display to Android instead of forcing portrait.
+    _browsePortrait =
+        compactPortrait && WindowSizePolicy.compactDisplay(logicalDisplaySize);
     return _applyMobileOrientation();
   }
 

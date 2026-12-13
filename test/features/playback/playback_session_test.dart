@@ -15,6 +15,7 @@ import 'package:bilisail/domain/app_failure.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
 import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/features/playback/application/playback_session.dart';
+import 'package:bilisail/features/playback/application/vod_route_health.dart';
 import 'package:bilisail/features/playback/application/featured_prepared_engine.dart';
 import 'package:bilisail/features/playback/application/card_preview_playback.dart';
 import 'package:bilisail/features/playback/application/playback_listening_mode.dart';
@@ -41,6 +42,238 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../support/video_card_fake_engine.dart';
 
 void main() {
+  testWidgets(
+    'pinning the active live line during a scheduled retry keeps that line',
+    (tester) async {
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(),
+        contentRepository: _FakeContentRepository()..liveLineCount = 2,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      await session.open(null, null, target: const LivePlaybackTarget('42'));
+      final first = engine.openedUris.single;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        engine._failures.add(
+          PlayerFailure(
+            PlayerFailureKind.liveReadTerminated,
+            'EOF',
+            engine.currentSnapshot.generation,
+          ),
+        );
+        if (attempt == 1) {
+          await session.changeLiveLine(0);
+          expect(engine.cacheRecoveryDisabled, true);
+          expect(engine.sources.length, 2);
+        }
+        await tester.pump(const Duration(seconds: 3));
+      }
+      expect(engine.openedUris, [first, first, first]);
+      expect(engine.openOptions.last.hasNetworkAlternative, false);
+    },
+  );
+  testWidgets(
+    'live cache underruns switch once and keep the backup on subsequent disconnects',
+    (tester) async {
+      final content = _FakeContentRepository()..liveLineCount = 2;
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(),
+        contentRepository: content,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      await session.open(null, null, target: const LivePlaybackTarget('42'));
+      final backup = session.media!.video.urls[1];
+      expect(engine.openOptions.last.hasNetworkAlternative, true);
+      for (final kind in [
+        PlayerFailureKind.cacheUnderrun,
+        PlayerFailureKind.networkRead,
+      ]) {
+        engine._failures.add(
+          PlayerFailure(kind, 'read', engine.currentSnapshot.generation),
+        );
+        await tester.pump(Duration.zero);
+        expect(session.liveLine, 1);
+        expect(engine.openedUris.last, backup);
+        expect(engine.openOptions.last.hasNetworkAlternative, false);
+      }
+      expect(content.targets.length, 1);
+    },
+  );
+  testWidgets(
+    'automatic live reconnect stays on the selected stream then rotates returned lines',
+    (tester) async {
+      final engine = _FakeEngine();
+      final content = _FakeContentRepository()..liveLineCount = 3;
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(),
+        contentRepository: content,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+        isRoomLive: (_, _) async => true,
+      );
+      addTearDown(session.close);
+      await session.open(null, null, target: const LivePlaybackTarget('42'));
+      final urls = session.media!.video.urls;
+      for (final index in [0, 1, 2]) {
+        engine._failures.add(
+          PlayerFailure(
+            PlayerFailureKind.liveReadTerminated,
+            'EOF',
+            engine.currentSnapshot.generation,
+          ),
+        );
+        await tester.pump(const Duration(seconds: 3));
+        expect(session.liveLine, index);
+        expect(engine.openedUris.last, urls[index]);
+      }
+      expect(engine.openOptions.last.hasNetworkAlternative, false);
+      engine._failures.add(
+        PlayerFailure(
+          PlayerFailureKind.networkRead,
+          'read',
+          engine.currentSnapshot.generation,
+        ),
+      );
+      await tester.pump(const Duration(seconds: 4));
+      expect(engine.sources.length, 4);
+      expect(content.targets.length, 1);
+    },
+  );
+
+  testWidgets(
+    'successful VOD underrun recovery scopes the next automatic open',
+    (tester) async {
+      final engine = _FakeEngine();
+      final media = _backupMedia();
+      final repository = _FakeRepository(autoResolve: true)
+        ..resolvedMedia = media;
+      var network = 1;
+      var elapsed = Duration.zero;
+      var lookups = 0;
+      final health = VodRouteHealth(
+        readNetwork: () async {
+          lookups++;
+          return network;
+        },
+        now: () => elapsed,
+      );
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+        vodRouteHealth: health,
+      );
+      addTearDown(session.close);
+      Future<void> open(String id) =>
+          session.open(_detail(id), _part(id), desiredPlaying: true);
+      await open('one');
+      expect(lookups, 0);
+      engine.emit(
+        engine.currentSnapshot.copyWith(
+          position: const Duration(seconds: 25),
+          rate: 2,
+        ),
+      );
+      engine._failures.add(
+        PlayerFailure(
+          PlayerFailureKind.cacheUnderrun,
+          'slow',
+          engine.currentSnapshot.generation,
+        ),
+      );
+      expect(session.isRecovering, true);
+      await tester.pump(Duration.zero);
+      expect(engine.openedUris, [media.video.urls[0], media.video.urls[1]]);
+      expect(
+        engine.openOptions.last.startPosition,
+        const Duration(seconds: 25),
+      );
+      expect(engine.openOptions.last.rate, 2);
+      expect(engine.openOptions.last.retainPresentation, true);
+      expect(engine.openOptions.last.hasNetworkAlternative, false);
+      expect(repository.qualities.length, 1);
+      expect(health.hasObservations, false);
+      for (var i = 26; i <= 31; i++) {
+        engine.emit(
+          engine.currentSnapshot.copyWith(position: Duration(seconds: i)),
+        );
+      }
+      expect(health.hasObservations, true);
+      await open('two');
+      expect(engine.openedUris.last, media.video.urls[1]);
+      network++;
+      await open('three');
+      expect(engine.openedUris.last, media.video.urls.first);
+      network--;
+      session.configureSettings(
+        AppSettings(mediaCdn: MediaCdnPreference.regular),
+      );
+      await open('four');
+      expect(engine.openedUris.last, media.video.urls.first);
+      session.configureSettings(const AppSettings.defaults());
+      elapsed = const Duration(seconds: 60);
+      await open('five');
+      expect(engine.openedUris.last, media.video.urls.first);
+    },
+  );
+  for (final swipe in [false, true]) {
+    test(
+      'featured standby waits for foreground buffer or an actual swipe (swipe=$swipe)',
+      () async {
+        final primary = _FakeEngine(openBufferAhead: Duration.zero);
+        final spare = _FakeEngine();
+        final repository = _FakeRepository(autoResolve: true);
+        final session = PlaybackSession(
+          engine: primary,
+          repository: repository,
+          progress: _FakeProgress(),
+          accountScope: () => 'guest',
+          featuredStandby: FeaturedPreparedEngine(createEngine: () => spare),
+          resolveFeatured: repository.resolve,
+        );
+        addTearDown(session.close);
+        final owner = Object();
+        final a = _detail('11'), b = _detail('22');
+        final next = (b.summary.id, '22');
+        session.setFeaturedNeighbor(owner, (a.summary.id, '11'), next);
+        await session.open(a, a.parts.single, desiredPlaying: true, rate: 2);
+        primary.emit(
+          primary.currentSnapshot.copyWith(
+            position: const Duration(seconds: 3),
+            buffered: const Duration(seconds: 12),
+          ),
+        );
+        await _flush();
+        expect(spare.sources, isEmpty);
+        if (swipe) {
+          session.setFeaturedSwipePreview(owner, next);
+        } else {
+          primary.emit(
+            primary.currentSnapshot.copyWith(
+              buffered: const Duration(seconds: 13),
+              isBuffering: true,
+            ),
+          );
+          await _flush();
+          expect(spare.sources, isEmpty);
+          primary.emit(primary.currentSnapshot.copyWith(isBuffering: false));
+        }
+        await _flush();
+        expect(spare.sources, hasLength(1));
+        expect(spare.currentSnapshot.volume, 0);
+      },
+    );
+  }
+
   test('featured slots use the target engine while foreground resolution is pending', () async {
     final primary = _FakeEngine();
     final spare = _FakeEngine();
@@ -196,6 +429,7 @@ void main() {
     expect(spare.sources, isEmpty);
     await session.open(a, a.parts.single);
     await _flush();
+    final pendingComments = foreground.pendingComments['22:1']!;
     expect(spare.openOptions.single.play, isFalse);
     expect(spare.openOptions.single.volume, 0);
     expect(
@@ -210,6 +444,7 @@ void main() {
     session.setFeaturedNeighbor(owner, (b.summary.id, '22'), null);
     await session.open(b, b.parts.single, desiredPlaying: false, volume: 37);
     expect(session.engine, same(spare));
+    expect(foreground.pendingComments['22:1'], same(pendingComments));
     expect(session.snapshots.value.desiredPlaying, isFalse);
     expect(spare.currentSnapshot.volume, 37);
     expect(spare.sources, hasLength(1));
@@ -217,6 +452,110 @@ void main() {
     expect(primary.disposed, isTrue);
     session.leaveFeatured(owner);
   });
+
+  test(
+    'a cold featured switch loads the resume segment during native open',
+    () async {
+      const resume = Duration(minutes: 7);
+      final engine = _FakeEngine();
+      final repository = _FakeRepository(
+        autoResolve: true,
+        mediaDuration: const Duration(minutes: 10),
+      );
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+        featuredStandby: FeaturedPreparedEngine(createEngine: _FakeEngine.new),
+        resolveFeatured: repository.resolve,
+        danmakuNow: () => Duration.zero,
+      );
+      addTearDown(session.close);
+      final screen = Object();
+      final a = _detail('11'), b = _detail('22');
+      session.setFeaturedNeighbor(screen, (a.summary.id, '11'), null);
+      await session.open(a, a.parts.single);
+      session.danmaku.setViewport(width: 800, height: 450);
+      await session.stop(clearCheckpoints: false);
+
+      session.setFeaturedNeighbor(screen, (b.summary.id, '22'), null);
+      final nativeOpen = engine.nextOpen = Completer<void>();
+      final opening = session.open(b, b.parts.single, position: resume);
+      await _flush();
+      expect(session.isResolving, isTrue);
+      expect(engine.openOptions.last.startPosition, resume);
+      expect(repository.pendingComments.keys, contains('22:2'));
+      expect(repository.pendingComments.keys, isNot(contains('22:1')));
+      repository.pendingComments['22:2']!.complete([
+        const TimedComment(
+          id: 'target',
+          position: resume,
+          text: 'target',
+          mode: 5,
+          color: 0xffffff,
+          fontSize: 24,
+        ),
+      ]);
+      await _flush();
+      expect(session.danmaku.frame(), isEmpty);
+      nativeOpen.complete();
+      await opening;
+      expect(session.danmaku.frame().single.event.id, 'target');
+    },
+  );
+
+  for (final enabled in [false, true]) {
+    test(
+      'featured autoplay=$enabled controls new clips and swipe previews',
+      () async {
+        final spare = _FakeEngine();
+        final repository = _FakeRepository(autoResolve: true);
+        final session = PlaybackSession(
+          engine: _FakeEngine(),
+          repository: repository,
+          progress: _FakeProgress(),
+          accountScope: () => 'guest',
+          featuredStandby: FeaturedPreparedEngine(createEngine: () => spare),
+          resolveFeatured: repository.resolve,
+        );
+        addTearDown(session.close);
+        session.configureSettings(
+          AppSettings(autoPlay: !enabled, featuredAutoPlay: enabled),
+        );
+        final screen = Object(), panel = Object();
+        final a = _detail('11'), b = _detail('22');
+        final first = (a.summary.id, '11'), second = (b.summary.id, '22');
+        session.attach(panel);
+        session.setFeaturedNeighbor(screen, first, second);
+        await session.activate(panel, a, a.parts.single, featured: true);
+        await _flush();
+        expect(session.snapshots.value.desiredPlaying, enabled);
+
+        // The next clip uses its mode's setting even after a manual command.
+        if (enabled) {
+          await session.pause();
+        } else {
+          await session.play();
+        }
+        session.setFeaturedSwipePreview(screen, second);
+        await _flush();
+        expect(
+          spare.currentSnapshot.phase,
+          enabled ? PlaybackPhase.playing : PlaybackPhase.paused,
+        );
+        expect(spare.currentSnapshot.volume, 0);
+        session.setFeaturedNeighbor(screen, second, first);
+        session.setFeaturedSwipePreview(screen, null, keepSelected: true);
+        await session.activate(panel, b, b.parts.single, featured: true);
+        expect(session.snapshots.value.desiredPlaying, enabled);
+
+        session.setFeaturedNeighbor(screen, first, second);
+        await session.activate(panel, a, a.parts.single, featured: true);
+        expect(session.snapshots.value.desiredPlaying, !enabled);
+      },
+    );
+  }
 
   for (final muteDuringHandoff in [false, true]) {
     test(
@@ -460,13 +799,11 @@ void main() {
         accountScope: () => 'guest',
       );
       addTearDown(session.close);
-      const first = (
+      final first = defaultAndroidAudioOutput.copyWith(
         driver: AndroidAudioDriver.opensles,
-        mode: OpenSlPerformanceMode.none,
       );
-      const second = (
-        driver: AndroidAudioDriver.auto,
-        mode: OpenSlPerformanceMode.latencyEffects,
+      final second = defaultAndroidAudioOutput.copyWith(
+        mode: AndroidAudioPerformanceMode.lowLatency,
       );
       session.configureSettings(AppSettings(androidAudioOutput: first));
       final gate = engine.nextOpen = Completer<void>();
@@ -571,9 +908,11 @@ void main() {
       await previews.start(cardPreviewMedia(), token);
       token.cancel();
       final engine = _FakeEngine();
+      var now = Duration.zero;
       final session = PlaybackSession(
         engine: engine,
         cardPreviews: previews,
+        startupNow: () => now,
         repository: _FakeRepository(autoResolve: true),
         progress: _FakeProgress(),
         accountScope: () => 'guest',
@@ -589,11 +928,23 @@ void main() {
         expect(previewEngine.disposals, 1);
         expect(engine.openOptions, isEmpty);
         // The user can select another video while Windows unregisters the texture.
+        await session.seek(const Duration(seconds: 30));
         final newest = session.open(_detail('two'), _part('two'));
         await _flush();
+        expect(session.commandPosition, Duration.zero);
+        now += const Duration(seconds: 4);
+        await session.seek(const Duration(seconds: 12));
         disposing.complete();
         await Future.wait([opening, newest]);
         expect(engine.openedUris.single.path, contains('two-video'));
+        expect(
+          engine.openOptions.single.openTimeout,
+          const Duration(seconds: 31),
+        );
+        expect(
+          engine.openOptions.single.startPosition,
+          const Duration(seconds: 12),
+        );
       } finally {
         if (!releasing.isCompleted) releasing.complete();
         if (!disposing.isCompleted) disposing.complete();
@@ -623,6 +974,46 @@ void main() {
     expect((engine.sources.single as ProgressiveSource).isAudioOnly, isTrue);
     expect(token.isCancelled, isFalse);
   });
+  test(
+    'changing the reporting interface applies to the active playback visit',
+    () async {
+      final engine = _FakeEngine();
+      final history = _FakeHistory();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(autoResolve: true),
+        progress: _FakeProgress(),
+        historyRepository: history,
+        accountScope: () => 'user:1',
+      );
+      addTearDown(session.close);
+      final settings = AppSettings(resumePlayback: false);
+      session.configureSettings(settings);
+      await session.open(_detail('11'), _part('11'));
+      await _flush();
+      final initial = history.reports.last;
+      expect(initial.reporting, PlaybackProgressReporting.automatic);
+      expect(initial.startedAtSeconds, isPositive);
+      final opens = engine.openOptions.length;
+
+      session.configureSettings(
+        settings.copyWith(
+          playbackProgressReporting: PlaybackProgressReporting.app,
+        ),
+      );
+      engine.emit(
+        engine.currentSnapshot.copyWith(position: const Duration(seconds: 12)),
+      );
+      await session.pause();
+      await _flush();
+      final next = history.reports.last;
+      expect(next.reporting, PlaybackProgressReporting.app);
+      expect(next.position, const Duration(seconds: 12));
+      expect(next.startedAtSeconds, initial.startedAtSeconds);
+      expect(engine.openOptions, hasLength(opens));
+    },
+  );
+
   test('recommendation attribution survives quality changes and clears for another video or account', () async {
     var epoch = 0;
     final engine = _FakeEngine();
@@ -641,6 +1032,7 @@ void main() {
     final attribution = RecommendationPlaybackContext(
       videoId: video.summary.id.value,
       trackId: 'from-feed',
+      appIdentityRevision: 1,
       sessionEpoch: 0,
     );
     final owner = Object();
@@ -653,9 +1045,11 @@ void main() {
     );
     await _flush();
     expect(history.reports.last.recommendation, same(attribution));
+    final initialSession = history.reports.last.mobile!.session;
     final nextAttribution = RecommendationPlaybackContext(
       videoId: video.summary.id.value,
       trackId: 'from-next-feed-click',
+      appIdentityRevision: 1,
       sessionEpoch: 0,
     );
     final opens = engine.openOptions.length;
@@ -673,6 +1067,15 @@ void main() {
     await session.pause();
     await _flush();
     expect(history.reports.last.recommendation, same(nextAttribution));
+    expect(history.reports.last.mobile!.session, isNot(initialSession));
+    await session.activate(owner, video, _part('11'));
+    engine.emit(
+      engine.currentSnapshot.copyWith(position: const Duration(seconds: 11)),
+    );
+    await session.pause();
+    await _flush();
+    expect(history.reports.last.mobile, isNull);
+    expect(history.reports.last.recommendation, isNull);
     await session.open(_detail('12'), _part('12'));
     await _flush();
     expect(history.reports.last.recommendation, isNull);
@@ -1071,6 +1474,7 @@ void main() {
             quality == 125 || quality == 126 || quality == 129,
           );
           expect(source.audio?.isHdr, isFalse);
+          expect(source.video.isDolbyVision, quality == 126);
           expect(
             engine.openOptions.last.androidVideoOutput,
             AndroidVideoOutputMode.directTexture,
@@ -1143,6 +1547,40 @@ void main() {
   }
 
   test(
+    'only a compatible same-part switch can hand off a paused backend',
+    () async {
+      final engine = _FakeEngine()..canReuseBackend = true;
+      final repository = _FakeRepository(autoResolve: true)
+        ..mediaForQuality = _colorMedia;
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      await session.open(_detail('one'), _part('one'));
+      final stops = engine.stopCount;
+      await session.changeQuality(64);
+      expect(engine.pauseCount, 1);
+      expect(engine.stopCount, stops);
+      expect(engine.currentSnapshot.phase, PlaybackPhase.playing);
+      await session.changeQuality(125);
+      expect(engine.stopCount, stops + 1);
+      await session.changeQuality(80);
+      expect(engine.stopCount, stops + 2);
+      await session.open(_detail('two'), _part('two'));
+      expect(engine.stopCount, stops + 3);
+      repository.failNextResolve = true;
+      await session.changeQuality(64);
+      expect(session.error, isNotNull);
+      expect(engine.stopCount, stops + 4);
+      expect(engine.currentSnapshot.phase, PlaybackPhase.idle);
+      expect(engine.maxSimultaneousPlayers, 1);
+    },
+  );
+
+  test(
     'HDR output hint uses the actual quality after a resolver fallback',
     () async {
       final engine = _FakeEngine();
@@ -1157,6 +1595,27 @@ void main() {
       await session.open(_detail('one'), _part('one'), quality: 125);
       expect(session.media?.quality, 80);
       expect((engine.sources.single as DashPairSource).video.isHdr, isFalse);
+    },
+  );
+
+  test(
+    'compatibility resolution cannot open the rejected DV stream again',
+    () async {
+      final engine = _FakeEngine()
+        ..nextOpenFailure = PlayerFailureKind.unsupportedVideoColor;
+      final repository = _FakeRepository(autoResolve: true)
+        ..resolvedMedia = _colorMedia(126);
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      await session.open(_detail('one'), _part('one'), quality: 126);
+      expect(repository.qualities, [126, 125]);
+      expect(engine.openOptions, hasLength(1));
+      expect(session.error, contains('未取得兼容视频流'));
     },
   );
 
@@ -1684,6 +2143,265 @@ void main() {
       target: const LivePlaybackTarget('99'),
     );
     expect(content.preferences.last, saved);
+  });
+
+  group('VOD recovery per interruption', () {
+    late _FakeEngine engine;
+    late _FakeRepository repository;
+    late _FakeContentRepository content;
+    late PlaybackSession session;
+
+    void setupSession() {
+      engine = _FakeEngine(openDuration: const Duration(hours: 9));
+      repository = _FakeRepository(autoResolve: true)
+        ..resolvedMedia = _backupMedia();
+      content = _FakeContentRepository();
+      session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        contentRepository: content,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      session.configureSettings(
+        AppSettings(autoPlay: true, resumePlayback: false),
+      );
+      addTearDown(session.close);
+    }
+
+    Future<void> open() => session.open(_detail('one'), _part('one'));
+
+    void advance(int seconds) {
+      engine.emit(
+        engine.currentSnapshot.copyWith(position: Duration(seconds: seconds)),
+      );
+    }
+
+    void fail(PlayerFailureKind kind) {
+      engine.emit(
+        engine.currentSnapshot.copyWith(
+          phase: PlaybackPhase.failed,
+          desiredPlaying: false,
+        ),
+      );
+      engine._failures.add(
+        PlayerFailure(kind, 'read failed', engine.currentSnapshot.generation),
+      );
+    }
+
+    for (final otherHost in [true, false]) {
+      testWidgets(
+        'VOD underrun prefers a different host pair when available ($otherHost)',
+        (tester) async {
+          setupSession();
+          final original = _backupMedia();
+          PlaybackTrack withSignatures(PlaybackTrack track) => PlaybackTrack(
+            urls: [
+              track.urls.first,
+              track.urls.first.replace(query: 'k=second'),
+              if (otherHost) track.urls.last,
+            ],
+            codec: track.codec,
+            bandwidth: track.bandwidth,
+          );
+          final media = PlaybackMedia(
+            video: withSignatures(original.video),
+            audio: withSignatures(original.audio!),
+            quality: original.quality,
+            qualities: original.qualities,
+            duration: original.duration,
+            headers: original.headers,
+          );
+          repository.resolvedMedia = media;
+          await open();
+          expect(engine.openedUris.single, media.video.urls.first);
+          advance(27);
+          fail(PlayerFailureKind.cacheUnderrun);
+          await tester.pump(Duration.zero);
+          final backup = engine.sources.last as DashPairSource;
+          expect(backup.video.uri, media.video.urls.last);
+          expect(backup.audio!.uri, media.audio!.urls.last);
+          expect(
+            engine.openOptions.last.startPosition,
+            const Duration(seconds: 27),
+          );
+          expect(engine.openOptions.last.hasNetworkAlternative, isFalse);
+          expect(repository.qualities, hasLength(1));
+        },
+      );
+    }
+
+    for (final startup in [true, false]) {
+      testWidgets(
+        'a later independent failure gets one retry after startup=$startup',
+        (tester) async {
+          setupSession();
+          if (startup) engine.nextOpenFailure = PlayerFailureKind.networkOpen;
+          await open();
+          if (!startup) {
+            advance(20);
+            fail(PlayerFailureKind.cacheUnderrun);
+            await tester.pump(Duration.zero);
+          }
+          expect(engine.sources, hasLength(2));
+          expect(engine.confirmedRoutes, isEmpty);
+          advance(21);
+          advance(25);
+          expect(engine.confirmedRoutes, [true]);
+          fail(PlayerFailureKind.networkRead);
+          await tester.pump(Duration.zero);
+          expect(engine.sources, hasLength(3));
+          expect(
+            engine.openOptions.last.startPosition,
+            const Duration(seconds: 25),
+          );
+          expect(repository.qualities, hasLength(1));
+          fail(PlayerFailureKind.networkRejected);
+          await tester.pump(const Duration(seconds: 4));
+          expect(engine.sources, hasLength(3));
+          expect(repository.qualities, hasLength(1));
+          expect(session.error, isNotNull);
+        },
+      );
+    }
+
+    testWidgets('buffering interrupts the four seconds of confirmed progress', (
+      tester,
+    ) async {
+      setupSession();
+      await open();
+      advance(20);
+      fail(PlayerFailureKind.networkRead);
+      await tester.pump(Duration.zero);
+      advance(22);
+      engine.emit(engine.currentSnapshot.copyWith(isBuffering: true));
+      engine.emit(engine.currentSnapshot.copyWith(isBuffering: false));
+      advance(25);
+      expect(engine.confirmedRoutes, isEmpty);
+      advance(26);
+      expect(engine.confirmedRoutes, [true]);
+    });
+
+    testWidgets(
+      'replaying cached frames up to the stall does not reset the retry',
+      (tester) async {
+        setupSession();
+        await open();
+        advance(30);
+        fail(PlayerFailureKind.networkRead);
+        await tester.pump(Duration.zero);
+        await session.seek(const Duration(seconds: 20));
+        advance(21);
+        advance(29);
+        advance(30);
+        fail(PlayerFailureKind.networkRead);
+        await tester.pump(Duration.zero);
+        expect(engine.confirmedRoutes, isEmpty);
+        expect(engine.sources, hasLength(2));
+        expect(session.error, isNotNull);
+      },
+    );
+
+    for (final kind in [
+      PlayerFailureKind.networkRead,
+      PlayerFailureKind.cacheUnderrun,
+      PlayerFailureKind.videoInterrupted,
+      PlayerFailureKind.networkRejected,
+    ]) {
+      testWidgets('refreshes both tracks at the confirmed position on $kind', (
+        tester,
+      ) async {
+        setupSession();
+        repository.resolvedMedia = _signedMedia(
+          'old',
+          expiredAudio: kind != PlayerFailureKind.networkRejected,
+        );
+        await open();
+        await session.setRate(2);
+        await session.setVolume(35);
+        advance(7300);
+        repository.resolvedMedia = _signedMedia('fresh');
+        fail(kind);
+        await tester.pump(Duration.zero);
+        expect(repository.qualities, [80, 64]);
+        expect(repository.codecs.last, VideoCodecPreference.hevc);
+        final source = engine.sources.last as DashPairSource;
+        expect(source.video.uri.host, 'fresh.example.test');
+        expect(source.audio!.uri.path, '/high.m4s');
+        expect(source.audio!.uri.host, 'fresh.example.test');
+        final options = engine.openOptions.last;
+        expect(options.startPosition, const Duration(seconds: 7300));
+        expect(options.volume, 35);
+        expect(options.rate, 2);
+        expect(options.retainPresentation, true);
+        expect(engine.currentSnapshot.desiredPlaying, true);
+        expect(engine.sources, hasLength(2));
+        advance(7301);
+        advance(7305);
+        expect(engine.confirmedRoutes, [false]);
+        fail(PlayerFailureKind.networkRejected);
+        await tester.pump(Duration.zero);
+        expect(repository.qualities, hasLength(3));
+      });
+    }
+
+    testWidgets(
+      'an expired opening pair bypasses its backup and cannot recurse',
+      (tester) async {
+        setupSession();
+        repository.resolvedMedia = _signedMedia('old', expiredAudio: true);
+        engine.nextOpenFailure = PlayerFailureKind.networkOpen;
+        engine.onOpenFailure = () {
+          repository.resolvedMedia = _backupMedia();
+          engine.nextOpenFailure = PlayerFailureKind.networkOpen;
+        };
+        await open();
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump(const Duration(seconds: 5));
+        expect(repository.qualities, hasLength(2));
+        expect(engine.openedUris.last, _backupMedia().video.urls.first);
+        expect(engine.sources, hasLength(2));
+        expect(session.error, isNotNull);
+      },
+    );
+
+    testWidgets('a late refreshed pair cannot replace a new part', (
+      tester,
+    ) async {
+      setupSession();
+      await open();
+      repository.autoResolve = false;
+      fail(PlayerFailureKind.networkRejected);
+      await tester.pump(Duration.zero);
+      final request = repository.resolveCancellations['one']!;
+      repository.autoResolve = true;
+      await session.open(_detail('two'), _part('two'));
+      expect(request.isCancelled, true);
+      repository.pendingResolves['one']!.complete(_signedMedia('late'));
+      await tester.pump();
+      expect(session.part!.cid, 'two');
+      expect(engine.openedUris, hasLength(2));
+      expect(engine.openedUris.last.host, isNot('late.example.test'));
+    });
+
+    testWidgets('PGC refresh keeps the episode and respects a pending pause', (
+      tester,
+    ) async {
+      setupSession();
+      const episode = PgcPlaybackTarget('7');
+      content.resolvedMedia = _signedMedia('old', expiredAudio: true);
+      await session.open(null, null, target: episode);
+      final pending = content.pending = Completer<PlaybackMedia>();
+      fail(PlayerFailureKind.networkRead);
+      await tester.pump(Duration.zero);
+      await session.pause();
+      pending.complete(_signedMedia('fresh'));
+      await tester.pump();
+      expect(content.targets, [episode, episode]);
+      expect(repository.qualities, isEmpty);
+      expect(engine.openedUris.last.host, 'fresh.example.test');
+      expect(engine.currentSnapshot.desiredPlaying, false);
+    });
   });
 
   group('interrupted DASH video recovery', () {
@@ -3178,6 +3896,70 @@ void main() {
     },
   );
 
+  test('pressure trims only inactive neighboring segments and resumes the paused source in place', () async {
+    const duration = Duration(minutes: 30);
+    const position = Duration(seconds: 361);
+    final engine = _FakeEngine(openDuration: duration);
+    final repository = _FakeRepository(
+      autoResolve: true,
+      mediaDuration: duration,
+    );
+    final session = PlaybackSession(
+      engine: engine,
+      repository: repository,
+      progress: _FakeProgress(),
+      accountScope: () => 'guest',
+      danmakuNow: () => Duration.zero,
+    );
+    addTearDown(session.close);
+    final owner = Object();
+    session.attach(owner);
+    await session.activate(
+      owner,
+      _detail('one'),
+      _part('one'),
+      position: position,
+    );
+    await session.pause();
+    session.danmaku.setViewport(width: 800, height: 450);
+    final requests = repository.pendingComments;
+    expect(requests.keys, unorderedEquals(['one:1', 'one:2', 'one:3']));
+    requests['one:1']!.complete([_comment('previous', 359)]);
+    requests['one:2']!.complete([_comment('current', 361)]);
+    requests['one:3']!.complete([_comment('next', 720)]);
+    await _flush();
+    requests.clear();
+    final generation = engine.currentSnapshot.generation;
+    Iterable<String> visible() =>
+        session.danmaku.frame().map((item) => item.event.id);
+    expect(visible(), unorderedEquals(['previous', 'current']));
+
+    // Pressure on an active owner must not evict either neighbor.
+    session.trimInactiveComments();
+    await session.deactivate(owner);
+    await session.activate(owner, _detail('one'), _part('one'));
+    expect(requests, isEmpty);
+    expect(visible(), unorderedEquals(['previous', 'current']));
+
+    await session.deactivate(owner);
+    session.trimInactiveComments();
+    session.trimInactiveComments();
+    expect(requests, isEmpty);
+    await session.activate(owner, _detail('one'), _part('one'));
+    // The tail of the previous segment is still visible. Even a slow or
+    // failed network must not leave a hole when the page comes back.
+    expect(requests.keys, ['one:3']);
+    expect(visible(), unorderedEquals(['previous', 'current']));
+    requests['one:3']!.complete([_comment('next', 720)]);
+    await _flush();
+    expect(visible(), unorderedEquals(['previous', 'current']));
+    expect(engine.openedUris, hasLength(1));
+    expect(engine.currentSnapshot.generation, generation);
+    expect(engine.currentSnapshot.position, position);
+    expect(engine.currentSnapshot.phase, PlaybackPhase.paused);
+    expect(engine.currentSnapshot.desiredPlaying, isFalse);
+  });
+
   test('equal snapshots suppress notifications while confirmed positions remain precise', () async {
     var now = Duration.zero;
     final engine = _FakeEngine();
@@ -3270,6 +4052,50 @@ void main() {
     expect(engine.sources, hasLength(2));
     await session.close();
   });
+
+  for (final manual in [true, false]) {
+    test(
+      'pause interrupts first play and waits for native pause manual=$manual',
+      () async {
+        final play = Completer<void>();
+        final pause = Completer<void>();
+        final engine = _FakeEngine()
+          ..nextPlay = play
+          ..nextPause = pause;
+        final session = PlaybackSession(
+          engine: engine,
+          repository: _FakeRepository(autoResolve: true),
+          progress: _FakeProgress(),
+          accountScope: () => 'guest',
+        );
+        addTearDown(session.close);
+        final opening = session.open(_detail('one'), _part('one'));
+        await _flush();
+        expect(engine.playCount, 1);
+        var done = false;
+        final suspending =
+            (manual
+                    ? session.togglePlaying()
+                    : session.setPlaybackAllowed(false))
+                .whenComplete(() {
+                  done = true;
+                });
+        await _flush();
+        expect(engine.pauseCount, 1);
+        play.complete();
+        await _flush();
+        expect(done, isFalse);
+        pause.complete();
+        await Future.wait([opening, suspending]);
+        expect(engine.pauseCount, 1);
+        expect(engine.currentSnapshot.phase, PlaybackPhase.paused);
+        if (!manual) {
+          await session.setPlaybackAllowed(true);
+          expect(engine.currentSnapshot.phase, PlaybackPhase.playing);
+        }
+      },
+    );
+  }
 
   for (final action in ['stop', 'close', 'replace', 'account', 'epoch']) {
     test(
@@ -5219,11 +6045,67 @@ void main() {
       final opening = session.open(_detail('11'), _part('11'));
       await _flush();
       await session.seek(const Duration(seconds: 10));
-      gate.complete(null);
+      await session.seekBy(const Duration(seconds: 5));
+      expect(session.commandPosition, const Duration(seconds: 15));
+      gate.complete(const Duration(seconds: 45));
       await opening;
       await _flush();
       expect(history.reads, isEmpty);
-      expect(engine.seekTargets, [const Duration(seconds: 10)]);
+      expect(engine.seekTargets, isEmpty);
+      expect(
+        engine.openOptions.single.startPosition,
+        const Duration(seconds: 15),
+      );
+      expect(engine.currentSnapshot.position, const Duration(seconds: 15));
+    },
+  );
+
+  test(
+    'pending seek is clamped to the new source and does not carry over',
+    () async {
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(autoResolve: true),
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      final opening = session.open(_detail('one'), _part('one'));
+      await session.seek(const Duration(hours: 1));
+      await opening;
+      expect(engine.openOptions.single.startPosition, session.media!.duration);
+      await session.open(_detail('two'), _part('two'));
+      expect(engine.openOptions.last.startPosition, Duration.zero);
+    },
+  );
+
+  test(
+    'local read error preserves playback and a paused unread record',
+    () async {
+      final gate = Completer<Duration?>();
+      final progress = _FakeProgress()..nextRead = gate;
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(autoResolve: true),
+        progress: progress,
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      final opening = session.open(
+        _detail('one'),
+        _part('one'),
+        desiredPlaying: false,
+      );
+      await _flush();
+      gate.completeError(StateError('local read failed'));
+      await opening;
+      expect(session.error, isNull);
+      expect(session.auxiliaryMessage, contains('本地进度读取失败'));
+      expect(engine.currentSnapshot.phase, PlaybackPhase.paused);
+      await session.stop();
+      expect(progress.writes, isEmpty);
     },
   );
 
@@ -5967,7 +6849,121 @@ void main() {
   );
 
   test(
-    'dense window trimming still authoritatively retains active comments',
+    'dense VOD keeps admitting new comments between 15s boundaries',
+    () async {
+      var now = Duration.zero;
+      final engine = _FakeEngine();
+      final repository = _FakeRepository(autoResolve: true);
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+        danmakuNow: () => now,
+      );
+      addTearDown(session.close);
+      session.configureSettings(
+        AppSettings(danmakuMaxPerSecond: 0, danmakuMaxOnScreen: 0),
+      );
+      await session.open(_detail('one'), _part('one'));
+      // 80 per media second. The old 500-item queue stopped at 19.68s
+      // after its 15s refresh, despite having the whole segment in memory.
+      repository.pendingComments['one:1']!.complete([
+        for (var i = 0; i < 80 * 40; i++)
+          TimedComment(
+            id: '$i',
+            text: 'message',
+            position: Duration(microseconds: 12500 * i),
+            mode: 1,
+            color: 0xffffff,
+            fontSize: 24,
+          ),
+      ]);
+      await _flush();
+      final dm = session.danmaku..setViewport(width: 800, height: 450);
+      for (var tick = 0; tick < 350; tick++) {
+        now = Duration(milliseconds: tick * 100);
+        engine.emit(engine.currentSnapshot.copyWith(position: now));
+        final frame = dm.frame();
+        expect(frame, isNotEmpty, reason: 'empty at $now');
+        expect(
+          now - frame.last.event.at,
+          lessThan(const Duration(seconds: 2)),
+          reason: 'no recent arrivals at $now',
+        );
+        expect(frame.map((p) => p.event.id).toSet(), hasLength(frame.length));
+      }
+      expect(engine.seekTargets, isEmpty);
+      expect(repository.pendingComments.keys, ['one:1']);
+      // Only an animation lifetime and the short look-ahead remain.
+      expect(dm.retainedEventCount, lessThanOrEqualTo(13 * 80));
+    },
+  );
+
+  test(
+    'empty slices, fractional rate and offset preserve whole-second limits',
+    () async {
+      var now = Duration.zero;
+      final engine = _FakeEngine();
+      final repository = _FakeRepository(autoResolve: true);
+      final session = PlaybackSession(
+        engine: engine,
+        repository: repository,
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+        danmakuNow: () => now,
+      );
+      addTearDown(session.close);
+      session.configureSettings(
+        AppSettings(
+          danmakuMaxPerSecond: 1,
+          danmakuOffset: const Duration(milliseconds: 500),
+        ),
+      );
+      await session.open(_detail('one'), _part('one'));
+      await session.setRate(1.25);
+      repository.pendingComments['one:1']!.complete([
+        for (final ms in [10000, 10999, 11000, 60000])
+          TimedComment(
+            id: '$ms',
+            position: Duration(milliseconds: ms),
+            text: '$ms',
+            mode: 1,
+            color: 0xffffff,
+            fontSize: 24,
+          ),
+      ]);
+      await _flush();
+      final dm = session.danmaku..setViewport(width: 800, height: 450);
+      expect(dm.pendingCount, 0);
+      for (var i = 1; i <= 23; i++) {
+        now = Duration(milliseconds: i * 400);
+        engine.emit(
+          engine.currentSnapshot.copyWith(
+            position: Duration(milliseconds: i * 500),
+          ),
+        );
+        expect(dm.frame().map((p) => p.event.id), [
+          if (i >= 21) '10000',
+          if (i >= 23) '11000',
+        ]);
+      }
+      // A large unsolicited clock movement and a confirmed backwards seek
+      // both need a fresh slice, even though the segment itself is cached.
+      engine.emit(
+        engine.currentSnapshot.copyWith(
+          position: const Duration(milliseconds: 60500),
+        ),
+      );
+      expect(dm.frame().single.event.id, '60000');
+      await session.seek(const Duration(milliseconds: 10500));
+      expect(dm.frame().single.event.id, '10000');
+      expect(repository.pendingComments.keys, ['one:1']);
+    },
+  );
+
+  test(
+    'dense timeline still authoritatively retains active comments',
     () async {
       var now = Duration.zero;
       final engine = _FakeEngine();
@@ -5984,11 +6980,12 @@ void main() {
       await session.open(_detail('one'), _part('one'));
       repository.pendingComments['one:1']!.complete([
         _comment('ongoing', 0),
-        for (var i = 0; i < 5999; i++) _comment('dense-$i', 1),
+        for (var i = 0; i < 10000; i++) _comment('dense-$i', 1),
       ]);
       await _flush();
       session.danmaku.setViewport(width: 800, height: 450);
       await session.setRate(3);
+      expect(session.danmaku.pendingCount, 10001);
       expect(session.danmaku.frame().single.event.id, 'ongoing');
       for (var step = 1; step <= 10; step++) {
         now = Duration(milliseconds: step * 500);
@@ -6003,7 +7000,7 @@ void main() {
         session.danmaku.frame().map((item) => item.event.id),
         contains('ongoing'),
       );
-      expect(session.danmaku.pendingCount, lessThanOrEqualTo(500));
+      expect(session.danmaku.pendingCount, 0);
       session.configureSettings(
         AppSettings(danmakuMaxPerSecond: 0, danmakuBlockedWords: ['ongoing']),
       );
@@ -6382,6 +7379,46 @@ void main() {
     },
   );
 
+  test('changing sponsor server replaces the in-flight query for the current video', () async {
+    final engine = _FakeEngine();
+    final sponsor = _FakeSponsor();
+    final session = PlaybackSession(
+      engine: engine,
+      repository: _FakeRepository(autoResolve: true),
+      progress: _FakeProgress(),
+      accountScope: () => 'guest',
+      sponsorRepository: sponsor,
+    );
+    addTearDown(session.close);
+    final owner = Object();
+    session.attach(owner);
+    await session.activate(owner, _detail('one'), _part('one'));
+    expect(sponsor.serverUrls['one'], isNull);
+    final defaultRequest = sponsor.pending['one']!;
+    final defaultCancellation = sponsor.cancellations['one']!;
+
+    const customUrl = 'https://example.com/sponsor';
+    session.configureSettings(AppSettings(sponsorBlockServerUrl: customUrl));
+    expect(defaultCancellation.isCancelled, isTrue);
+    expect(sponsor.serverUrls['one'], Uri.parse(customUrl));
+    defaultRequest.complete([_sponsorSegment]);
+    await _flush();
+    expect(session.sponsorSegments, isEmpty);
+    expect(session.sponsorLoading, isTrue);
+
+    sponsor.pending['one']!.complete([_sponsorSegment]);
+    await _flush();
+    expect(session.sponsorSegments, [_sponsorSegment]);
+    expect(session.sponsorLoading, isFalse);
+
+    session.configureSettings(const AppSettings.defaults());
+    expect(sponsor.serverUrls['one'], isNull);
+    expect(session.sponsorSegments, isEmpty);
+    sponsor.pending['one']!.complete(const []);
+    await _flush();
+    expect(engine.openedUris, hasLength(1));
+  });
+
   test(
     'PGC loads community segments using the selected real bvid and cid',
     () async {
@@ -6413,6 +7450,54 @@ void main() {
       expect(engine.seekTargets, isEmpty);
       await session.skipSponsor(_sponsorSegment);
       expect(engine.seekTargets, [const Duration(seconds: 20)]);
+    },
+  );
+
+  test(
+    'skip shortcut follows the official PGC intro and outro boundaries',
+    () async {
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(autoResolve: true),
+        contentRepository: _FakeContentRepository()
+          ..resolvedMedia = _media(
+            'pgc',
+            80,
+            const Duration(minutes: 2),
+            pgcSkipSegments: const [_officialIntro, _officialOutro],
+          ),
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      addTearDown(session.close);
+      final shortcuts = PlaybackShortcutController(
+        session: session,
+        settings: () => const ShortcutSettings.defaults(),
+        active: () => true,
+        fullscreen: () => false,
+        toggleFullscreen: () {},
+        toggleDanmaku: () {},
+        volumeFeedback: (_) {},
+      );
+      addTearDown(shortcuts.dispose);
+      await session.open(null, null, target: const PgcPlaybackTarget('7'));
+      for (final second in [9, 10, 20, 89, 90, 110]) {
+        engine.emit(
+          engine.currentSnapshot.copyWith(position: Duration(seconds: second)),
+        );
+        await shortcuts.execute(
+          ShortcutAction.skipSegment,
+          InputStroke(
+            identity: 'J',
+            device: InputDevice.keyboard,
+            phase: InputPhase.down,
+            sequence: second,
+            chord: const ShortcutChord('J'),
+          ),
+        );
+      }
+      expect(engine.seekTargets, [_officialIntro.end, _officialOutro.end]);
     },
   );
 
@@ -6763,6 +7848,7 @@ void main() {
     sponsor.pending['one']!.completeError(StateError('offline'));
     await _flush();
     expect(session.sponsorSegments, [intro]);
+    expect(session.sponsorState, SponsorLoadState.failed);
     expect(session.error, isNull);
     expect(engine.currentSnapshot.phase, PlaybackPhase.playing);
   });
@@ -7148,6 +8234,48 @@ void main() {
       await session.close();
     },
   );
+
+  for (final mode in [
+    WorkspaceNavigationMode.singlePage,
+    WorkspaceNavigationMode.dualTabs,
+  ]) {
+    test(
+      'restores the first source after many detached owners in $mode',
+      () async {
+        final engine = _FakeEngine();
+        final session = PlaybackSession(
+          engine: engine,
+          repository: _FakeRepository(autoResolve: true),
+          progress: _FakeProgress(),
+          accountScope: () => 'guest',
+        )..configureSettings(AppSettings.defaults(navigationMode: mode));
+        addTearDown(session.close);
+        final original = Object();
+        session.attach(original);
+        await session.activate(original, _detail('00'), _part('00'));
+        await session.seek(const Duration(milliseconds: 1700));
+        await session.setRate(1.5);
+        await session.pause();
+        var previous = original;
+        for (var index = 1; index <= 80; index++) {
+          final next = Object();
+          session.attach(next);
+          await session.activate(next, _detail('$index'), _part('$index'));
+          session.detach(previous);
+          previous = next;
+        }
+        final restored = Object();
+        session.attach(restored);
+        await session.activate(restored, _detail('00'), _part('00'));
+        expect(
+          engine.currentSnapshot.position,
+          const Duration(milliseconds: 1700),
+        );
+        expect(engine.currentSnapshot.phase, PlaybackPhase.paused);
+        expect(engine.currentSnapshot.rate, 1.5);
+      },
+    );
+  }
 
   test('closing suspended owner retains unclosed owner checkpoints', () async {
     final engine = _FakeEngine();
@@ -8223,6 +9351,33 @@ PlaybackMedia _colorMedia(int quality) {
   );
 }
 
+PlaybackMedia _signedMedia(String host, {bool expiredAudio = false}) {
+  PlaybackTrack track(String name, {bool expired = false}) => PlaybackTrack(
+    urls: [
+      for (final node in [host, if (expiredAudio) 'backup'])
+        Uri.https('$node.example.test', '/$name.m4s', {
+          'deadline': expired ? '1600000000' : '4102444800',
+        }),
+    ],
+    codec: name == 'video' ? 'hvc1' : 'mp4a',
+    bandwidth: 1000,
+  );
+  final low = track('low');
+  final high = track('high', expired: expiredAudio);
+  return PlaybackMedia(
+    video: track('video'),
+    audio: host == 'old' ? high : low,
+    audioTracks: [
+      PlaybackAudioTrack(quality: AudioQualityPreference.aac64, track: low),
+      PlaybackAudioTrack(quality: AudioQualityPreference.aac192, track: high),
+    ],
+    quality: 64,
+    qualities: const [64],
+    duration: const Duration(hours: 9),
+    headers: const {},
+  );
+}
+
 PlaybackMedia _backupMedia() => PlaybackMedia(
   video: PlaybackTrack(
     urls: [
@@ -8505,12 +9660,24 @@ final class _FakeProgress implements PlaybackProgressStore {
 final class _FakeEngine
     implements
         PlayerEngine,
+        PlaybackRouteControl,
         AudioGainControl,
         PlaybackCacheControl,
         AndroidAudioOutputControl,
         PlaybackPresentationControl {
-  _FakeEngine({this.openDuration = const Duration(minutes: 2)});
+  _FakeEngine({
+    this.openDuration = const Duration(minutes: 2),
+    this.openBufferAhead = const Duration(seconds: 16),
+  });
   final Duration openDuration;
+  final Duration openBufferAhead;
+  bool cacheRecoveryDisabled = false;
+  final confirmedRoutes = <bool>[];
+  @override
+  void confirmNetworkRecovery({required bool hasNetworkAlternative}) =>
+      confirmedRoutes.add(hasNetworkAlternative);
+  @override
+  void disableCacheUnderrunRecovery() => cacheRecoveryDisabled = true;
   final _snapshots = StreamController<PlaybackSnapshot>.broadcast(sync: true);
   final _failures = StreamController<PlayerFailure>.broadcast(sync: true);
   PlaybackSnapshot _current = const PlaybackSnapshot(
@@ -8586,9 +9753,13 @@ final class _FakeEngine
   Stream<PlaybackSnapshot> get snapshots => _snapshots.stream;
   @override
   Stream<PlayerFailure> get failures => _failures.stream;
+  bool canReuseBackend = false;
   @override
-  PlayerCapabilities get capabilities =>
-      const PlayerCapabilities(externalAudio: true, externalAudioHeaders: true);
+  PlayerCapabilities get capabilities => PlayerCapabilities(
+    externalAudio: true,
+    externalAudioHeaders: true,
+    canReuseBackend: canReuseBackend,
+  );
 
   @override
   Future<void> confirmPreparedPresentation(Duration timeout) async {
@@ -8610,7 +9781,10 @@ final class _FakeEngine
   Future<void> open(ResolvedMediaSource source, OpenOptions options) async {
     ++_playRevision;
     // Same-source recovery delegates replacement/release to PlayerEngine.open.
-    if (options.retainPresentation) _players = 0;
+    if (options.retainPresentation ||
+        canReuseBackend && _current.phase == PlaybackPhase.paused) {
+      _players = 0;
+    }
     _players++;
     if (_players > maxSimultaneousPlayers) maxSimultaneousPlayers = _players;
     sources.add(source);
@@ -8646,6 +9820,9 @@ final class _FakeEngine
         generation: _current.generation + 1,
         position: options.startPosition,
         duration: openDuration,
+        buffered: options.startPosition + openBufferAhead < openDuration
+            ? options.startPosition + openBufferAhead
+            : openDuration,
         rate: options.rate,
         volume: options.volume,
         desiredPlaying: options.play,
@@ -8790,17 +9967,22 @@ final class _FakeSponsor implements SponsorRepository {
   final requestedVideos = <String, VideoId>{};
   final pending = <String, Completer<List<SponsorSegment>>>{};
   final requestedCategories = <String, List<String>>{};
+  final serverUrls = <String, Uri?>{};
+  final cancellations = <String, RequestCancellation>{};
   @override
   Future<List<SponsorSegment>> segments(
     VideoId video,
     String cid, {
     required List<String> categories,
+    Uri? serverUrl,
     required RequestCancellation cancellation,
   }) {
     final result = Completer<List<SponsorSegment>>();
     pending[cid] = result;
     requestedVideos[cid] = video;
     requestedCategories[cid] = List.of(categories);
+    serverUrls[cid] = serverUrl;
+    cancellations[cid] = cancellation;
     return result.future;
   }
 }

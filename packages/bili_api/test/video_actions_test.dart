@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:bili_api/bili_api.dart';
+import 'package:bili_api/src/app_profile.dart';
 import 'package:test/test.dart';
 
 ApiHttpResponse response(Object? data, {int status = 200}) => ApiHttpResponse(
@@ -219,6 +220,83 @@ void main() {
     });
     expect(transport.posts, 1);
   });
+  test('App coin uses one signed form without Web credentials', () async {
+    final now = DateTime.utc(2026, 11, 30, 12);
+    final transport = _Transport();
+    final client = VideoActionsClient(
+      BiliApiClient(
+        transport: transport,
+        cookieJar: cookies(),
+        prepareWebRequests: true,
+        clock: () => now,
+      ),
+    );
+    await client.coinWithApp(
+      '9007199254740993',
+      2,
+      buvid: 'fixture-device-1234',
+      accessToken: 'fixture-app-access',
+      accountMid: '123',
+    );
+    expect(transport.uri, Uri.https('app.bilibili.com', '/x/v2/view/coin/add'));
+    expect(
+      transport.fields,
+      AndroidPhoneProfile.sign({
+        'aid': '9007199254740993',
+        'multiply': '2',
+        'select_like': '0',
+        'access_key': 'fixture-app-access',
+      }, now),
+    );
+    expect(
+      transport.headers,
+      allOf(
+        isNot(contains('Cookie')),
+        containsPair('buvid', 'fixture-device-1234'),
+        containsPair(
+          'User-Agent',
+          AndroidPhoneProfile.userAgentFor(const AppDeviceInfo()),
+        ),
+        containsPair('x-bili-mid', '123'),
+        containsPair('x-bili-aurora-eid', 'UFYC'),
+      ),
+    );
+    expect(transport.gets, isEmpty);
+    expect(transport.posts, 1);
+  });
+
+  test('App coin rejects an old session before it can send the form', () async {
+    final session = _Session();
+    final transport = _Transport();
+    final deviceLoad = Completer<AppDeviceInfo>();
+    final client = VideoActionsClient(
+      BiliApiClient(
+        transport: transport,
+        sessionProvider: session,
+        loadAppDevice: () => deviceLoad.future,
+      ),
+    );
+    final pending = client.coinWithApp(
+      '42',
+      1,
+      buvid: 'fixture-device-1234',
+      accessToken: 'fixture-app-access',
+      accountMid: '1',
+    );
+    session.epoch++;
+    deviceLoad.complete(const AppDeviceInfo());
+    await expectLater(
+      pending,
+      throwsA(
+        isA<ApiFailure>().having(
+          (e) => e.category,
+          'category',
+          ApiFailureCategory.cancelled,
+        ),
+      ),
+    );
+    expect(transport.posts, 0);
+  });
   test(
     'coin code -401 requires verification and never replays the POST',
     () async {
@@ -295,21 +373,68 @@ void main() {
     expect(transport.posts, 1);
   });
   test('state and folders parse typed values and preserve large IDs', () async {
-    final transport = _Transport();
-    final client = VideoActionsClient(BiliApiClient(transport: transport));
+    final transport = _Transport()
+      ..result = response({
+        'like': true,
+        'coin': 2,
+        'favorite': false,
+        'season_fav': true,
+      });
+    final client = VideoActionsClient(
+      BiliApiClient(transport: transport, cookieJar: cookies()),
+    );
     final state = await client.loadState('BV1234567890', '42');
+    expect(transport.gets.single.path, '/x/web-interface/archive/relation');
+    expect(transport.gets.single.queryParameters, {
+      'bvid': 'BV1234567890',
+      'aid': '42',
+    });
+    expect(transport.headers['Cookie'], contains('SESSDATA=fixture-session'));
     expect(state.liked, true);
     expect(state.coins, 2);
     expect(state.favorited, false);
     final folders = await client.folders('1', '42');
     expect(folders.single.id, '9007199254740993');
     expect(folders.single.containsVideo, true);
+    expect(transport.gets.last.path, '/x/v3/fav/folder/created/list-all');
     expect(transport.gets.last.queryParameters, {
       'up_mid': '1',
       'rid': '42',
       'type': '2',
     });
   });
+  test(
+    'video relation accepts integral coin counts and rejects partial state',
+    () async {
+      final transport = _Transport();
+      final client = VideoActionsClient(BiliApiClient(transport: transport));
+      const relation = {'like': false, 'coin': 1.0, 'favorite': true};
+      transport.result = response(relation);
+      final state = await client.loadState('BV1234567890', '42');
+      expect(state.coins, 1);
+      expect(state.favorited, isTrue);
+      expect(state.liked, isFalse);
+      for (final invalid in [
+        for (final key in relation.keys) {...relation}..remove(key),
+        {...relation, 'coin': 0.5},
+        {...relation, 'coin': -1},
+      ]) {
+        transport.gets.clear();
+        transport.result = response(invalid);
+        await expectLater(
+          client.loadState('BV1234567890', '42'),
+          throwsA(
+            isA<ApiFailure>().having(
+              (e) => e.category,
+              'category',
+              ApiFailureCategory.protocol,
+            ),
+          ),
+        );
+        expect(transport.gets.single.path, '/x/web-interface/archive/relation');
+      }
+    },
+  );
   test('Dio form encodes once and never follows redirect', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final bodies = <String>[];
@@ -366,17 +491,16 @@ final class _Transport implements ApiTransport, ApiFormTransport {
     ApiCancellation? cancellation,
   }) async {
     gets.add(uri);
-    if (uri.path == '/x/web-interface/view') return result;
-    return response(switch (uri.path) {
-      '/x/web-interface/archive/has/like' => 1,
-      '/x/web-interface/archive/coins' => {'multiply': 2},
-      '/x/v2/fav/video/favoured' => {'favoured': false},
-      _ => {
+    this.headers = headers;
+    return switch (uri.path) {
+      '/x/web-interface/view' || '/x/web-interface/archive/relation' => result,
+      '/x/v3/fav/folder/created/list-all' => response({
         'list': [
           {'id': '9007199254740993', 'title': '收藏夹', 'fav_state': 1},
         ],
-      },
-    });
+      }),
+      _ => throw StateError('Unexpected video action read'),
+    };
   }
 
   @override

@@ -7,7 +7,6 @@ import '../../../domain/video.dart';
 import '../../../domain/user.dart';
 import '../domain/dynamic_author.dart';
 import '../../../core/network/api_requests.dart';
-import '../../video/domain/video_actions_repository.dart';
 import '../domain/home_channel.dart';
 import '../domain/home_repository.dart';
 import 'watch_later_removal_controller.dart';
@@ -143,12 +142,18 @@ final class HomeController extends Notifier<HomeState> {
   int _reconcileUntilPage = 0;
   final Map<(HomeEntryKind, String), RequestCancellation> _removals = {};
   final Set<(HomeEntryKind, String)> _removedEntries = {};
-  final Set<(HomeEntryKind, String)> _uncertainRemovals = {};
   Set<(HomeEntryKind, String)> get _pending => Set.unmodifiable(_removals.keys);
   @override
   HomeState build() {
     if (query.channel == HomeChannel.watchLater) {
-      ref.listen(watchLaterRemovalProvider(query.scope), (_, next) {
+      ref.listen(watchLaterRemovalProvider(query.scope), (previous, next) {
+        if (previous != null && next.clearRevision > previous.clearRevision) {
+          // The server decides which entries have been watched. Supersede any
+          // pre-cleanup read in each retained tab, including other workspaces.
+          ref.invalidateSelf();
+          return;
+        }
+        if (previous?.removed.length == next.removed.length) return;
         final items = state.items.asData?.value;
         state = HomeState(
           items: items == null
@@ -191,7 +196,6 @@ final class HomeController extends Notifier<HomeState> {
     _pagesWithoutNewItems = 0;
     _reconcileUntilPage = 0;
     _removedEntries.clear();
-    _uncertainRemovals.clear();
     state = HomeState(unsubscribing: _pending);
     final repository = ref.read(homeRepositoryProvider);
     try {
@@ -382,7 +386,6 @@ final class HomeController extends Notifier<HomeState> {
         _removals.containsKey(key)) {
       return false;
     }
-    if (_uncertainRemovals.contains(key)) throw const UnknownWriteOutcome();
     final repository = ref.read(homeRepositoryProvider);
     final epoch = ref.read(sessionEpochProvider)();
     final filter = _favoriteFilter;
@@ -442,7 +445,6 @@ final class HomeController extends Notifier<HomeState> {
           error is AppFailure && error.kind == AppFailureKind.cancelled) {
         return false;
       }
-      if (error is UnknownWriteOutcome) _uncertainRemovals.add(key);
       rethrow;
     } finally {
       _removals.remove(key);

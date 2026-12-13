@@ -1,3 +1,4 @@
+import '../../../core/presentation/television_scope.dart';
 import '../../../domain/user.dart';
 import '../../../domain/dynamic_post.dart';
 import '../../../shared/ui/responsive_card_grid.dart';
@@ -7,6 +8,7 @@ import '../../../shared/ui/season_card.dart';
 import '../../../shared/ui/sliver_dynamic_post_list.dart';
 import '../../../shared/ui/network_avatar.dart';
 import '../../../shared/ui/app_cover_image.dart';
+import '../../../shared/ui/app_refresh_indicator.dart';
 import '../../../shared/ui/paged_scroll_viewport.dart';
 
 import 'package:material_ui/material_ui.dart';
@@ -31,8 +33,7 @@ import '../../../shared/ui/video_card.dart';
 import '../../../shared/ui/video_card_interaction_scope.dart';
 import '../../video/domain/video_card_interactions.dart';
 import '../../video/domain/video_actions_repository.dart';
-import '../../video/domain/watch_later_queue.dart';
-import '../../video/application/watch_later_queue_registry.dart';
+import 'watch_later_toolbar.dart';
 import '../../../shared/ui/state_view.dart';
 import '../../../shared/ui/app_notice.dart';
 import '../../../shared/ui/workspace_link.dart';
@@ -45,7 +46,6 @@ import '../application/favorite_playback_queue.dart';
 import '../application/watch_later_removal_controller.dart';
 import '../domain/home_channel.dart';
 import '../domain/home_repository.dart';
-import '../../dynamic/domain/dynamic_link.dart';
 
 final class HomeContent extends ConsumerStatefulWidget {
   const HomeContent({
@@ -74,6 +74,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
   HomeQuery? _bodyQuery;
   Set<(HomeEntryKind, String)>? _bodyUnsubscribing;
   Set<String>? _bodyWatchLaterPending;
+  bool _bodyClearing = false;
   bool? _bodyHasLogin;
   bool? _bodyCanUnsubscribe;
   bool? _bodyCanFavorite;
@@ -81,6 +82,8 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
   FavoriteQueueRequest? _favoriteRequest;
   UserId? _dynamicAuthor;
   String? _accountScope;
+  String _day = '';
+  bool _bodyTimeline = false;
 
   void _clearBodyCache() {
     _bodyItems = null;
@@ -101,6 +104,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         oldWidget.isSignedIn != widget.isSignedIn) {
       _clearBodyCache();
       _folder = null;
+      _day = '';
       _liveParent = null;
       _visitedQueries.clear();
     }
@@ -128,6 +132,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
     final scope = repository.accountScope;
     if (_accountScope != scope) {
       _accountScope = scope;
+      _day = '';
       _dynamicAuthor = null;
       _folder = null;
       _visitedQueries.clear();
@@ -239,7 +244,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         contentVersion: feed,
         onLoadMore: controller.loadMore,
         onRefresh: refresh,
-        builder: (scrollController) => RefreshIndicator(
+        builder: (scrollController) => AppRefreshIndicator(
           onRefresh: refresh,
           child: CustomScrollView(
             key: _dynamicAuthor != null
@@ -402,12 +407,15 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         ref.read(homeRepositoryProvider) is HomeSubscriptionRepository;
     final canFavorite =
         ref.read(homeRepositoryProvider) is HomeFavoriteRepository;
+    final timeline = query.section == '时间表' && TelevisionScope.active(context);
     final cached = _bodySliver;
     if (cached != null &&
+        _bodyTimeline == timeline &&
         identical(items, _bodyItems) &&
         query == _bodyQuery &&
         setEquals(feed.unsubscribing, _bodyUnsubscribing) &&
         setEquals(watchLaterActions?.pending, _bodyWatchLaterPending) &&
+        _bodyClearing == (watchLaterActions?.clearing != null) &&
         (widget.onLogin != null) == _bodyHasLogin &&
         canUnsubscribe == _bodyCanUnsubscribe &&
         canFavorite == _bodyCanFavorite) {
@@ -415,11 +423,23 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
     }
     // Pagination status only changes the footer. Preserve the child delegate
     // until entries or card actions change, so retained rows are not rebuilt.
+    _bodyTimeline = timeline;
     _bodyItems = items;
+    final days = <String>{
+      if (timeline)
+        for (final item in items) ?item.timelineDay,
+    };
+    if (!days.contains(_day)) _day = '';
+    if (_day.isNotEmpty) {
+      items = items
+          .where((item) => item.timelineDay == _day)
+          .toList(growable: false);
+    }
     _bodyQuery = query;
     _bodyUnsubscribing = feed.unsubscribing;
     _bodyCanFavorite = canFavorite;
     _bodyWatchLaterPending = watchLaterActions?.pending;
+    _bodyClearing = watchLaterActions?.clearing != null;
     _bodyHasLogin = widget.onLogin != null;
     _bodyCanUnsubscribe = canUnsubscribe;
     if (widget.channel == HomeChannel.dynamic) {
@@ -450,6 +470,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
     }
     final grid = SliverResponsiveCardGrid(
       itemCount: items.length,
+      identityAt: (i) => (items[i].kind, items[i].id, items[i].previewCid),
       itemBuilder: (context, index) {
         final item = items[index];
         final key = ValueKey((item.kind, item.id));
@@ -467,6 +488,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
                   ? VideoCardMenu(
                       actions: const [VideoCardMenuAction.removeWatchLater],
                       busy:
+                          watchLaterActions?.clearing != null ||
                           watchLaterActions?.pending.contains(item.id) == true,
                       onSelected: (_) => _removeWatchLater(item, query.scope),
                     )
@@ -553,6 +575,26 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         return _EntryCard(key: key, entry: item, onTap: () => _open(item));
       },
     );
+    if (days.isNotEmpty) {
+      return _bodySliver = SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(
+            child: ContentSectionTabs<String>(
+              entries: [('', '全部'), for (final day in days) (day, day)],
+              value: _day,
+              onSelected: (day) {
+                if (day == _day) return;
+                setState(() {
+                  _day = day;
+                  _clearBodyCache();
+                });
+              },
+            ),
+          ),
+          grid,
+        ],
+      );
+    }
     return _bodySliver = switch (widget.channel) {
       HomeChannel.videoDynamic => CardCoverScope(
         group: CardCoverGroup.videoDynamic,
@@ -678,6 +720,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         content: Text('确定取消订阅“${entry.title}”吗？'),
         actions: [
           TextButton(
+            autofocus: TelevisionScope.active(context),
             onPressed: () => Navigator.of(dialogContext).pop(false),
             child: const Text('取消'),
           ),
@@ -740,6 +783,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         ),
         actions: [
           TextButton(
+            autofocus: TelevisionScope.active(context),
             onPressed: () => Navigator.of(dialogContext).pop(false),
             child: const Text('取消'),
           ),
@@ -864,39 +908,15 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
         await _playFavorites(request, initial: VideoId(entry.bvid!));
         return;
       }
-      if (widget.channel == HomeChannel.watchLater && visibleItems != null) {
-        final scope = ref.read(homeRepositoryProvider).accountScope;
-        final queue = ref
-            .read(watchLaterQueueRegistryProvider)
-            .capture(
-              scope: scope,
-              sessionEpoch: ref.read(sessionEpochProvider)(),
-              items: [
-                for (final candidate in visibleItems)
-                  if (candidate.kind == HomeEntryKind.video &&
-                      VideoId(candidate.bvid ?? '').isValid)
-                    WatchLaterQueueItem(
-                      entryId: candidate.id,
-                      aid: candidate.aid,
-                      video: VideoSummary(
-                        id: VideoId(candidate.bvid!),
-                        access: candidate.access,
-                        title: candidate.title,
-                        coverUrl: candidate.coverUrl?.toString() ?? '',
-                        cover43Url: candidate.cover43Url,
-                        author: candidate.authorName,
-                        duration: candidate.duration ?? Duration.zero,
-                        authorId: UserId.tryParse(candidate.authorMid),
-                      ),
-                      playCountText: candidate.playCountText,
-                      danmakuCountText: candidate.danmakuCountText,
-                    ),
-              ],
-            );
-        if (queue != null && queue.indexOf(VideoId(entry.bvid!)) >= 0) {
-          context.openWorkspaceLink('/video/${entry.bvid}?queue=${queue.id}');
-          return;
-        }
+      if (widget.channel == HomeChannel.watchLater &&
+          visibleItems != null &&
+          openWatchLaterQueue(
+            context,
+            ref,
+            visibleItems,
+            initial: VideoId(entry.bvid!),
+          )) {
+        return;
       }
       context.openWorkspaceLink('/video/${entry.bvid}');
       return;
@@ -906,44 +926,7 @@ final class _HomeContentState extends ConsumerState<HomeContent> {
     if (!WorkspaceLinkScope.openingInBackground) await _openLink(uri);
   }
 
-  Future<void> _openDynamicLink(Uri uri) async {
-    if (context.openArticleOrCourseLink(uri)) return;
-    final query = dynamicSearchQuery(uri);
-    if (query != null) {
-      context.openWorkspaceLink(
-        Uri(path: '/search', queryParameters: {'q': query}).toString(),
-      );
-      return;
-    }
-    final topic = dynamicTopicId(uri);
-    if (topic != null) {
-      context.openWorkspaceLink('/topic/$topic');
-      return;
-    }
-    final video = dynamicVideo(uri);
-    if (video != null) {
-      context.openWorkspaceLink('/video/${video.value}');
-      return;
-    }
-    final pgc = dynamicPgcRoute(uri);
-    if (pgc != null) {
-      context.openWorkspaceLink(pgc);
-      return;
-    }
-    final room = dynamicLiveRoom(uri);
-    if (room != null) {
-      context.openWorkspaceLink('/live/${room.value}');
-      return;
-    }
-    if (WorkspaceLinkScope.openingInBackground) return;
-    var opened = false;
-    try {
-      opened = await ref.read(webLinkOpenerProvider)(uri);
-    } on PlatformException {
-      opened = false;
-    }
-    if (mounted && !opened) showAppNotice(context, '无法打开链接，请稍后重试');
-  }
+  Future<void> _openDynamicLink(Uri uri) => context.openBilibiliLink(uri);
 
   Future<void> _openLink(Uri uri) async {
     var opened = false;

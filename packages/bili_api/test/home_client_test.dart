@@ -432,6 +432,8 @@ void main() {
       section: '时间表',
       page: 1,
     );
+    expect(timeline.items.single.timelineDay, '10-5');
+    expect(timeline.items.single.id, '12:22');
     expect(timeline.items.single.subtitle, '10-5 12:00 · 第2话');
     expect(timeline.hasMore, false);
   });
@@ -510,6 +512,7 @@ void main() {
                 'id': 124,
                 'bvid': 'BV1234567890',
                 'title': '可观看',
+                'page': 3,
                 'upper': {'name': 'UP'},
               },
             ],
@@ -527,6 +530,7 @@ void main() {
       expect(result.items.length, 2);
       expect(result.items.first.bvid, isNull);
       expect(result.items.last.bvid, 'BV1234567890');
+      expect(result.items.last.partCount, 3);
       expect(transport.requests.single.queryParameters['media_id'], '42');
       expect(transport.requests.single.queryParameters['pn'], '2');
     },
@@ -543,13 +547,19 @@ void main() {
                 'title': '有播放量',
                 'pic': 'http://i0.hdslb.com/wide.jpg',
                 'cover43': '//i0.hdslb.com/standard.jpg',
+                'pgc_label': '',
                 'cid': '12345',
+                'videos': 2,
                 'progress': 30,
                 'stat': {'view': 12345, 'danmaku': 178},
               },
               {
                 'bvid': 'BV1234567891',
                 'title': '零播放量',
+                'pgc_label': '番剧',
+                'pages': [
+                  {'cid': '101'},
+                ],
                 'cid': 0,
                 'progress': 0,
                 'stat': {'view': 0, 'play': 999, 'danmaku': 0},
@@ -557,6 +567,7 @@ void main() {
               {
                 'bvid': 'BV1234567892',
                 'title': '缺少播放量',
+                'is_pgc': true,
                 'cover43': 'https:/broken.jpg',
                 'progress': 0,
                 'stat': {'danmaku': 3},
@@ -587,6 +598,8 @@ void main() {
         '0',
         '3',
       ]);
+      expect(result.items.map((item) => item.partCount), [2, 1, null]);
+      expect(result.items.map((item) => item.isPgc), [false, true, true]);
       expect(result.items.map((item) => item.previewCid), [
         '12345',
         null,

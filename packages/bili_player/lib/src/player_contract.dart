@@ -18,8 +18,9 @@ final class MediaTrack {
     this.codec,
     this.embeddedAudioCodec,
     this.bandwidth,
-    this.isHdr = false,
-  });
+    bool isHdr = false,
+    this.isDolbyVision = false,
+  }) : isHdr = isHdr || isDolbyVision;
 
   final Uri uri;
   final MediaRequestPolicy requestPolicy;
@@ -32,6 +33,9 @@ final class MediaTrack {
   /// Resolver hint available before decoding. HDR requires GPU tone mapping
   /// when presented through an SDR Flutter texture rather than HDR passthrough.
   final bool isHdr;
+
+  /// Hint to probe the platform Dolby decoder. The selected stream must confirm it.
+  final bool isDolbyVision;
 }
 
 sealed class ResolvedMediaSource {
@@ -120,7 +124,8 @@ final class OpenOptions {
   final AndroidVideoOutputMode androidVideoOutput;
   final Duration openTimeout;
 
-  /// The caller can replace a starved network input during this open.
+  /// The caller can switch to an alternate URI if this network input
+  /// cannot start or repeatedly fails to supply playable media.
   final bool hasNetworkAlternative;
 
   /// Explicit media-time windows are limited to two minutes. With no override,
@@ -140,6 +145,7 @@ final class OpenOptions {
 
   /// For paused on-demand sources, confirm both decoded tracks and defer
   /// confirming the first presented video frame until the surface is visible.
+  /// Network video can use a shorter readahead window until presentation.
   final bool preload;
 }
 
@@ -273,6 +279,10 @@ enum PlayerFailureKind {
   nativePlayback,
   networkOpen,
   networkRead,
+
+  /// The media server denied a request (HTTP 403 or 410).
+  networkRejected,
+  cacheUnderrun,
   liveReadTerminated,
   videoInterrupted,
   disposed,
@@ -294,9 +304,14 @@ final class PlayerCapabilities {
   const PlayerCapabilities({
     required this.externalAudio,
     required this.externalAudioHeaders,
+    this.canReuseBackend = false,
   });
   final bool externalAudio;
   final bool externalAudioHeaders;
+
+  /// A paused source can be replaced directly by open(). The engine checks
+  /// compatibility with the new tracks before retaining any native resources.
+  final bool canReuseBackend;
 }
 
 abstract interface class PlayerEngine {
@@ -330,4 +345,10 @@ abstract interface class AndroidAudioOutputControl {
 
 abstract interface class PlaybackCacheControl {
   Future<void> setCacheLimits(PlaybackCacheLimits limits);
+}
+
+/// Update route recovery for the current source without reloading it.
+abstract interface class PlaybackRouteControl {
+  void confirmNetworkRecovery({required bool hasNetworkAlternative});
+  void disableCacheUnderrunRecovery();
 }

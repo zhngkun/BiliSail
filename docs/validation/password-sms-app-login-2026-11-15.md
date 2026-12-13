@@ -1,6 +1,6 @@
 # 密码／短信登录取得 App 与 Web 双凭据
 
-日期：2026-11-15。按用户要求，密码／短信入口改为 App Passport 登录，成功后统一保存 Cookie、App access／refresh token；删除推荐设置的来源说明和身份摘要。“官网登录”保留独立 Web 兼容路径；已有 Web 会话不自动转换或退出。
+日期：2026-11-15。按用户要求，密码／短信入口改为 App Passport 登录，成功后统一保存 Cookie、App access／refresh token；删除推荐设置的来源说明和身份摘要。当时保留的“官网登录”现已移除，已有 Web 会话仍可恢复，见[统一登录](../unified-login-design.md)。
 
 ## 来源与依赖
 
@@ -12,7 +12,9 @@ RSA 使用项目已有的纯 Dart `pointycastle 4.0.0`（MIT），bili_api 增�
 
 ## 端点登记
 
-固定 host 为 `passport.bilibili.com`，JSON，无分页，不携带主账号 Cookie／旧 access_key。沿用 App HD UA、buvid、build=2001100、android_hd profile。GET 在单次 25 秒 deadline 内最多 3 次只读尝试；所有 POST 单次提交，结果不明不重放。整个登录尝试有效期 10 分钟。
+固定 host 为 `passport.bilibili.com`，JSON，无分页，不携带主账号 Cookie／旧 access_key。GET 在单次 25 秒 deadline 内最多 3 次只读尝试；所有 POST 单次提交，结果不明不重放。整个登录尝试有效期 10 分钟。
+
+自 2026-12-05 起，此流程的 App 请求使用与首页推荐相同的 Android 手机版身份（9.21.0、build 9210300、`mobi_app=android`、请求头 `app-key: android64`）。密码登录、短信发送及短信登录表单共用手机版统计参数。安全中心确认手机号后，使用同一手机版签名和本次登录的 buvid 交换授权码。下表中的验证码 Web 注册仍单独发送。升级时直接恢复已有会话，扫码继续使用专用扫码签名。
 
 | method / path | 鉴权／签名及结果 |
 | --- | --- |
@@ -34,7 +36,7 @@ RSA 使用项目已有的纯 Dart `pointycastle 4.0.0`（MIT），bili_api 增�
 - [会话仓储](../../lib/features/auth/data/session_repository.dart)持有 generation、隔离登录客户端、取消范围、SMS key、验证 URI 和凭据队列。页面通过[控制器](../../lib/features/auth/application/auth_controller.dart)与[领域端口](../../lib/features/auth/domain/password_sms_auth_repository.dart)操作，不请求网络或解析 DTO。
 - 双凭据成功后，沿用隔离 Cookie jar 的 nav 校验、token UID 一致性、单份 version=2 安全快照及提交／回滚流程。账号不匹配、安全写失败、关闭／登出或迟到响应都不能遗留半套登录。旧 version=1 和可选 App 字段的 version=2 快照继续兼容，无 SQLite 迁移。
 - [表单](../../lib/features/auth/presentation/password_sms_login_dialog.dart)只在点击时发短信，成功后 60 秒冷却；等待验证码允许后台查看短信。提交中进入系统后台取消本次尝试；关闭即刻使结果失效。成功或销毁时清空密码／验证码。
-- 密码／短信按钮使用 App 流程，官网登录保留显式 Web 路径，扫码不变。推荐[设置](../../lib/features/settings/presentation/recommendation_settings_section.dart)保留来源选择与过滤，不再显示来源说明、游客／账号／失效摘要和身份重试入口。
+- 密码／短信按钮使用 App 流程，当时另有官网登录入口，扫码不变。推荐[设置](../../lib/features/settings/presentation/recommendation_settings_section.dart)保留来源选择与过滤，不再显示来源说明、游客／账号／失效摘要和身份重试入口。
 
 ## 验证
 

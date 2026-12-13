@@ -2,6 +2,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../domain/video.dart';
+import '../../../core/network/api_requests.dart';
+import '../../../core/presentation/television_scope.dart';
+import '../../../shared/ui/television_danmaku_input.dart';
 import '../../../shared/ui/app_notice.dart';
 import '../../../shared/ui/danmaku_composer_draft.dart';
 import '../../../shared/ui/danmaku_send_style_button.dart';
@@ -64,6 +67,10 @@ class _VideoDanmakuComposerState extends ConsumerState<VideoDanmakuComposer> {
     }
     final text = _text.text.trim();
     if (text.isEmpty) return;
+    if (TelevisionScope.active(context) && text.runes.length > 100) {
+      showAppNotice(context, '弹幕最多 100 字，请缩短后发送');
+      return;
+    }
     final session = ref.read(playbackSessionProvider);
     if (session.detail?.summary.id != widget.detail.summary.id ||
         session.part?.cid != widget.part.cid ||
@@ -112,13 +119,22 @@ class _VideoDanmakuComposerState extends ConsumerState<VideoDanmakuComposer> {
   Widget build(BuildContext context) {
     final aid = widget.detail.aid;
     if (aid == null) return const SizedBox.shrink();
-    final state = ref.watch(
-      videoActionsControllerProvider((id: widget.detail.summary.id, aid: aid)),
-    );
+    final provider = videoActionsControllerProvider((
+      id: widget.detail.summary.id,
+      aid: aid,
+    ));
+    final state = ref.watch(provider);
+    final uncertain = state.uncertain.contains('send');
     final session = ref.watch(playbackSessionProvider);
+    final tv = TelevisionScope.active(context);
+    final epoch = tv ? ref.read(sessionEpochProvider)() : null;
+    final generation = tv ? session.sourceGeneration : null;
+    final source = tv
+        ? (widget.detail.summary.id, widget.part.playbackKey)
+        : null;
     return Container(
       height: (MediaQuery.textScalerOf(context).scale(12) + 20).clamp(
-        44,
+        tv ? 56 : 44,
         double.infinity,
       ),
       decoration: BoxDecoration(
@@ -146,32 +162,56 @@ class _VideoDanmakuComposerState extends ConsumerState<VideoDanmakuComposer> {
             enabled: !state.busy,
           ),
           Expanded(
-            child: TextField(
-              controller: _text,
-              autofocus: DanmakuComposerDraft.autofocusOf(context),
-              maxLength: 100,
-              enabled: !state.busy,
-              style: const TextStyle(fontSize: 12, color: Colors.white),
-              onSubmitted: (_) => _send(),
-              decoration: InputDecoration(
-                hintText: state.signedIn ? '发个友善的弹幕见证当下' : '登录后发送弹幕',
-                hintStyle: const TextStyle(fontSize: 12, color: Colors.white60),
-                counterText: '',
-                isDense: true,
-                border: InputBorder.none,
-                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+            child: tv
+                ? TelevisionDanmakuInput(
+                    controller: _text,
+                    signedIn: state.signedIn,
+                    busy: state.busy,
+                    stillCurrent: () =>
+                        mounted &&
+                        (widget.detail.summary.id, widget.part.playbackKey) ==
+                            source &&
+                        session.sourceGeneration == generation &&
+                        ref.read(sessionEpochProvider)() == epoch,
+                  )
+                : TextField(
+                    controller: _text,
+                    autofocus: DanmakuComposerDraft.autofocusOf(context),
+                    maxLength: 100,
+                    enabled: !state.busy,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    onSubmitted: (_) => _send(),
+                    decoration: InputDecoration(
+                      hintText: state.signedIn ? '发个友善的弹幕见证当下' : '登录后发送弹幕',
+                      hintStyle: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.white60,
+                      ),
+                      counterText: '',
+                      isDense: true,
+                      border: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                  ),
+          ),
+          if (uncertain)
+            Tooltip(
+              message: '核对上一条弹幕的发送结果后恢复发送',
+              child: TextButton(
+                onPressed: state.busy
+                    ? null
+                    : ref.read(provider.notifier).acknowledgeDanmaku,
+                child: const Text('已核对', style: TextStyle(fontSize: 12)),
+              ),
+            )
+          else
+            TextButton(
+              onPressed: state.busy ? null : _send,
+              child: Text(
+                state.busy ? '发送中' : '发送',
+                style: const TextStyle(fontSize: 12),
               ),
             ),
-          ),
-          TextButton(
-            onPressed: state.busy || state.uncertain.contains('send')
-                ? null
-                : _send,
-            child: Text(
-              state.busy ? '发送中' : '发送',
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
         ],
       ),
     );

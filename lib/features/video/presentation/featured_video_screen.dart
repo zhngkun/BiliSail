@@ -10,6 +10,8 @@ import '../../../core/input/input_stroke.dart';
 import '../../../core/input/shortcut_dispatcher.dart';
 import '../../../core/platform/window_size_policy.dart';
 import '../../../core/presentation/input_scope.dart';
+import '../../../core/presentation/television_playback_scope.dart';
+import '../../../core/presentation/television_scope.dart';
 import '../../../core/presentation/workspace_activity.dart';
 import '../../../core/presentation/page_back_scope.dart';
 import '../../../core/presentation/motion_preferences.dart';
@@ -23,22 +25,28 @@ import '../../../shared/ui/content_link_scope.dart';
 import '../../../shared/ui/featured_navigation_scope.dart';
 import '../../../shared/ui/featured_paging_scope.dart';
 import '../../../shared/ui/featured_selection_scope.dart';
+import '../../../shared/ui/playback_navigation.dart';
 import '../../../shared/ui/playback_page_commands.dart';
-import '../../../shared/ui/player_picture.dart';
 import '../../../shared/ui/playback_split_layout.dart';
+import '../../../shared/ui/player_picture.dart';
+import '../../../shared/ui/scrollable_wheel_listener.dart';
 import '../../../shared/ui/state_view.dart';
 import '../../feed/application/featured_feed_controller.dart';
 import '../../playback/application/playback_manager.dart';
 import '../../playback/application/playback_session.dart';
 import '../application/video_controller.dart';
+import '../application/video_extras_controller.dart';
 import '../application/featured_video_preparation.dart';
 import 'featured_video_overlay.dart';
+import 'video_casting_episodes.dart';
 import 'video_comments_panel.dart';
+import 'video_introduction.dart';
 import 'video_screen.dart' show VideoPlayerBuilder;
+import 'video_episode_list.dart';
 
 enum _Info { description, comments }
 
-class FeaturedVideoScreen extends ConsumerStatefulWidget {
+class FeaturedVideoScreen extends StatelessWidget {
   const FeaturedVideoScreen({
     super.key,
     required this.createController,
@@ -46,6 +54,7 @@ class FeaturedVideoScreen extends ConsumerStatefulWidget {
     required this.onLogin,
     required this.onOpenUser,
     required this.splitWidth,
+    this.onSearchTag,
     this.onOpenDetails,
     this.onReturnToVideo,
     this.seedAttribution,
@@ -55,6 +64,7 @@ class FeaturedVideoScreen extends ConsumerStatefulWidget {
   final VideoPlayerBuilder playerBuilder;
   final VoidCallback onLogin;
   final ValueChanged<UserId> onOpenUser;
+  final ValueChanged<String>? onSearchTag;
   final int splitWidth;
   final void Function(VideoId id, String? cid, Duration? position)?
   onOpenDetails;
@@ -62,17 +72,35 @@ class FeaturedVideoScreen extends ConsumerStatefulWidget {
   final ContentLink seedLink;
   final RecommendationPlaybackContext? seedAttribution;
   @override
-  ConsumerState<FeaturedVideoScreen> createState() =>
-      _FeaturedVideoScreenState();
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) =>
+        _FeaturedVideoViewer(screen: this, bounds: bounds),
+  );
 }
 
-class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
+class _FeaturedVideoViewer extends ConsumerStatefulWidget {
+  const _FeaturedVideoViewer({required this.screen, required this.bounds});
+
+  final FeaturedVideoScreen screen;
+  final BoxConstraints bounds;
+
+  bool get wide => bounds.maxWidth >= screen.splitWidth;
+
+  @override
+  ConsumerState<_FeaturedVideoViewer> createState() =>
+      _FeaturedVideoViewerState();
+}
+
+class _FeaturedVideoViewerState extends ConsumerState<_FeaturedVideoViewer>
     with WidgetsBindingObserver {
+  FeaturedVideoScreen get screen => widget.screen;
   PlaybackSession? _preparingSession;
   int? _previewingIndex;
   int _direction = 1;
   bool _appVisible = true;
   bool _routeCurrent = true;
+  bool _television = false;
+  bool _economy = false;
 
   @override
   void initState() {
@@ -102,7 +130,7 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
   }
 
   void _nominate(VideoSummary selected, int index) {
-    if (_preparingSession == null) return;
+    if (_preparingSession == null || _economy) return;
     final candidate =
         feed.at(index + _direction) ?? feed.at(index - _direction);
     _preparingSession?.setFeaturedNeighbor(this, (
@@ -130,7 +158,7 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
 
   void _syncSwipePreview({bool updateClip = false}) {
     final session = _preparingSession;
-    if (!_canPage || session == null || !pages.hasClients) return;
+    if (_economy || !_canPage || session == null || !pages.hasClients) return;
     final page = pages.page;
     if (page == null) return;
     final offset = page - feed.selected;
@@ -165,7 +193,8 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     });
   }
 
-  late final feed = widget.createController()..addListener(_changed);
+  late final feed = screen.createController()..addListener(_changed);
+  final _castingEpisodes = VideoCastingEpisodes();
   late final PageController pages = PageController(
     keepPage: false,
     // Media permission can detach the viewport while the feed stays mounted.
@@ -173,6 +202,8 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
       if (!position.hasViewportDimension) pages.jumpToPage(feed.selected);
     },
   );
+  late final _scrollBehavior = _FeaturedScrollBehavior(_wheel)
+      .copyWith(scrollbars: false);
   final _visitedParts = <(VideoId, String?)>{};
   bool _showVideoOverlays = true;
   _FeaturedTouchDrag? _touchDrag;
@@ -184,11 +215,18 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
   bool resettingPage = false;
   int? selectionRevision;
   int refreshRevision = 0;
-  late bool seedPositionPending = widget.seedLink.position != null;
+  late bool seedPositionPending = screen.seedLink.position != null;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _television = TelevisionPlaybackScope.maybeOf(context) != null;
+    final economy = TelevisionScope.maybeOf(context)?.economy == true;
+    if (!_economy && economy) {
+      _clearSwipePreview();
+      _preparingSession?.leaveFeatured(this);
+    }
+    _economy = economy;
     active =
         WorkspaceActivity.isActive(context) &&
         WorkspaceMediaPermission.isAllowed(context);
@@ -207,6 +245,12 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     if (active || selectionRevision == null) selectionRevision = revision;
     if (active) presented = true;
     feed.setActive(active, reload: reload);
+  }
+
+  @override
+  void didUpdateWidget(_FeaturedVideoViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.wide && !widget.wide && panel != null) _cancelPaging();
   }
 
   void _changed() {
@@ -273,12 +317,16 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
   }
 
   bool get _canPage =>
-      active && _appVisible && _routeCurrent && !resettingPage && panel == null;
+      active &&
+      _appVisible &&
+      _routeCurrent &&
+      !resettingPage &&
+      ((widget.wide && !_television) || panel == null);
 
   bool get _canStep =>
       _canPage && !moving && (!pages.hasClients || pages.page == feed.selected);
 
-  void _settle(int index) {
+  void _settle(int index, {bool fromTouchDrag = false}) {
     final selected = feed.at(index);
     if (!_canPage || index == feed.selected || selected == null) return;
     final detail = videoDetailProvider(selected.id);
@@ -288,6 +336,16 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     _clearSwipePreview(keepSelected: true);
     seedPositionPending = false;
     feed.select(index);
+    if (fromTouchDrag && _direction > 0) {
+      final navigation = FeaturedNavigationScope.maybeOf(context);
+      if (navigation case (
+        placement: FeaturedNavigationPlacement.bottom,
+        visible: true,
+        :final onToggle,
+      )) {
+        onToggle();
+      }
+    }
   }
 
   void _wheel(PointerSignalEvent event) {
@@ -312,7 +370,7 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
 
   void _toggle(_Info kind) {
     setState(() => panel = panel == kind ? null : kind);
-    if (panel != null) _cancelPaging();
+    if (panel != null && (!widget.wide || _television)) _cancelPaging();
   }
 
   CommandOutcome _pageWithKey(InputStroke stroke, int direction) {
@@ -335,21 +393,28 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     }
     if (notification is ScrollUpdateNotification) _syncSwipePreview();
     if (notification is ScrollEndNotification && pages.hasClients) {
+      final fromTouchDrag = _touchDrag != null;
       _touchDrag = null;
+      final position = pages.position;
       final page = pages.page;
-      if (page == null || page != page.roundToDouble()) return false;
-      final index = page.round();
+      if (page == null) return false;
       scheduleMicrotask(() {
         if (!mounted ||
+            !_canPage ||
             !pages.hasClients ||
-            pages.position.isScrollingNotifier.value ||
-            pages.page != index) {
+            !identical(pages.position, position) ||
+            position.isScrollingNotifier.value ||
+            pages.page != page) {
           return;
         }
-        if (index == feed.selected) {
+        final index = page.round();
+        if (page != index) {
+          // An interrupted scroll must not strand the viewport between clips.
+          pages.jumpToPage(feed.selected);
+        } else if (index == feed.selected) {
           _clearSwipePreview();
         } else {
-          _settle(index);
+          _settle(index, fromTouchDrag: fromTouchDrag);
         }
       });
     }
@@ -394,8 +459,8 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
       watchFeaturedVideoPreparation(
         ref,
         current: current,
-        previous: feed.at(feed.selected - 1),
-        next: feed.at(feed.selected + 1),
+        previous: _economy ? null : feed.at(feed.selected - 1),
+        next: _economy ? null : feed.at(feed.selected + 1),
         hasReusableMedia: _preparingSession?.hasFeaturedVisit,
       );
       if (current != null && detail?.value != null) {
@@ -419,11 +484,19 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     final restoreBottomNavigation =
         navigation != null &&
             navigation.placement == FeaturedNavigationPlacement.bottom &&
-            !navigation.visible &&
-            WindowSizePolicy.isMobile(Theme.of(context).platform)
+            !navigation.visible
         ? navigation.onToggle
         : null;
-    final backAction = widget.onReturnToVideo ?? restoreBottomNavigation;
+    final backAction =
+        screen.onReturnToVideo ??
+        (WindowSizePolicy.isMobile(Theme.of(context).platform)
+            ? restoreBottomNavigation
+            : null);
+    final wide = _television ? widget.bounds.maxWidth >= 850 : widget.wide;
+    final openPanel = panel;
+    final needsNavigationFallback =
+        current == null ||
+        _partFor(current, detail?.value, seed: false) == null;
     return PageBackHandler(
       enabled: active && (panel != null || backAction != null),
       onBack: () {
@@ -446,66 +519,60 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
                         actionLabel: '重新加载',
                         onAction: feed.hasMore ? feed.load : feed.refresh,
                       )
-              : LayoutBuilder(
-                  builder: (context, bounds) {
-                    final wide = bounds.maxWidth >= widget.splitWidth;
-                    final info = detail?.value;
-                    final show = panel != null && info != null;
-                    return Stack(
-                      children: [
-                        Positioned.fill(
-                          right: wide && show
-                              ? PlaybackSplitLayout.sidebarWidth
-                              : 0,
-                          child: NotificationListener<ScrollNotification>(
-                            onNotification: _onPaging,
-                            child: PageView.builder(
-                              controller: pages,
-                              scrollDirection: Axis.vertical,
-                              // Our physics selects the page for finger drags
-                              // and delegates other input to PageScrollPhysics.
-                              pageSnapping: false,
-                              // Keep one viewport on either side so a prepared
-                              // texture is attached before the first drag frame.
-                              allowImplicitScrolling: _canPage,
-                              physics: _canPage
-                                  ? _FeaturedScrollPhysics(
-                                      feed.first,
-                                      () => _touchDrag,
-                                      reduceMotion: shouldReduceMotion(context),
-                                    )
-                                  : const NeverScrollableScrollPhysics(),
-                              itemCount: feed.end,
-                              itemBuilder: (context, index) =>
-                                  _page(index, detail),
-                            ),
-                          ),
+              : Stack(
+                  children: [
+                    Positioned.fill(
+                      right: wide && openPanel != null
+                          ? PlaybackSplitLayout.sidebarWidth
+                          : 0,
+                      child: NotificationListener<ScrollNotification>(
+                        onNotification: _onPaging,
+                        child: PageView.builder(
+                          controller: pages,
+                          scrollBehavior: _scrollBehavior,
+                          scrollDirection: Axis.vertical,
+                          // Our physics selects the page for finger drags
+                          // and delegates other input to PageScrollPhysics.
+                          pageSnapping: false,
+                          // Keep one viewport on either side so a prepared
+                          // texture is attached before the first drag frame.
+                          allowImplicitScrolling: !_economy && _canPage,
+                          physics: _canPage
+                              ? _FeaturedScrollPhysics(
+                                  feed.first,
+                                  () => _touchDrag,
+                                  reduceMotion: shouldReduceMotion(context),
+                                )
+                              : const NeverScrollableScrollPhysics(),
+                          itemCount: feed.end,
+                          itemBuilder: (context, index) => _page(index, detail),
                         ),
-                        if (show && !wide)
-                          Positioned.fill(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: () => setState(() => panel = null),
-                            ),
-                          ),
-                        if (show)
-                          Positioned(
-                            right: 0,
-                            left: wide ? null : 0,
-                            top: wide ? 0 : null,
-                            bottom: 0,
-                            width: wide
-                                ? PlaybackSplitLayout.sidebarWidth
-                                : null,
-                            height: wide ? null : bounds.maxHeight * .62,
-                            child: _infoPanel(info),
-                          ),
-                      ],
-                    );
-                  },
+                      ),
+                    ),
+                    if (openPanel != null && !wide)
+                      Positioned.fill(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => setState(() => panel = null),
+                        ),
+                      ),
+                    if (openPanel != null)
+                      Positioned(
+                        key: const ValueKey('featured-info-panel'),
+                        right: 0,
+                        left: wide ? null : 0,
+                        top: wide || _television ? 0 : null,
+                        bottom: 0,
+                        width: wide ? PlaybackSplitLayout.sidebarWidth : null,
+                        height: wide || _television
+                            ? null
+                            : widget.bounds.maxHeight * .62,
+                        child: _infoPanel(openPanel, current, detail),
+                      ),
+                  ],
                 ),
           if (feed.error case final message?
-              when current != null && panel == null)
+              when current != null && (wide || openPanel == null))
             PositionedDirectional(
               start: 8,
               end: 8,
@@ -522,10 +589,7 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
                 ),
               ),
             ),
-          if (navigation?.placement == FeaturedNavigationPlacement.bottom &&
-              navigation?.visible == false &&
-              (current == null ||
-                  _partFor(current, detail?.value, seed: false) == null))
+          if (restoreBottomNavigation != null && needsNavigationFallback) ...[
             const PositionedDirectional(
               end: 8,
               bottom: 8,
@@ -534,6 +598,19 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
                 child: FeaturedNavigationToggle(color: Colors.white),
               ),
             ),
+            PositionedDirectional(
+              start: 0,
+              top: 0,
+              child: Material(
+                color: Colors.black54,
+                child: PlaybackBackButton(
+                  color: Colors.white,
+                  iconSize: 20,
+                  onPressed: restoreBottomNavigation,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -549,9 +626,9 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
             session.part?.cid == cid
         ? session.snapshots.value.position
         : seed && seedPositionPending
-        ? widget.seedLink.position
+        ? screen.seedLink.position
         : null;
-    widget.onOpenDetails?.call(id, cid, position);
+    screen.onOpenDetails?.call(id, cid, position);
   }
 
   Widget _page(int index, AsyncValue<VideoDetail>? result) {
@@ -568,7 +645,6 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
     final part = _partFor(item, detail, seed: seed);
     final pictureCid = item.previewCid ?? part?.cid;
     return Listener(
-      onPointerSignal: _wheel,
       onPointerCancel: (event) {
         if (event.kind == PointerDeviceKind.touch) {
           _touchDrag?.targetPage = feed.selected;
@@ -588,12 +664,16 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
                   inline,
                   seed: seed,
                   failed: result?.hasError == true,
-                  overlay: active && _showVideoOverlays && detail != null
+                  overlay:
+                      active &&
+                          !_television &&
+                          _showVideoOverlays &&
+                          detail != null
                       ? (opacity) => FeaturedVideoOverlay(
                           detail: detail,
                           controlsOpacity: opacity,
-                          onLogin: widget.onLogin,
-                          onOpenUser: widget.onOpenUser,
+                          onLogin: screen.onLogin,
+                          onOpenUser: screen.onOpenUser,
                           onShowDescription: () => _toggle(_Info.description),
                           onShowComments: () => _toggle(_Info.comments),
                         )
@@ -635,6 +715,9 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
                   controller: inline.controller,
                   child: VideoSurface(
                     engine: engine,
+                    autoSwitchSystemHdr:
+                        identical(engine, session.engine) &&
+                        session.autoSwitchSystemHdr(fullScreen: false),
                     keepScreenOn: identical(engine, session.engine),
                   ),
                 ),
@@ -667,11 +750,31 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
               children: [error, overlay(const AlwaysStoppedAnimation(0.0))],
             );
     }
+    final builder = Builder(
+      builder: (context) => screen.playerBuilder(context, detail, part),
+    );
+    final author =
+        UserId.tryParse(detail.authorMid) ??
+        detail.summary.authorId ??
+        item.authorId;
+    final player = _television
+        ? TelevisionPlaybackActions(
+            blocked: panel != null,
+            previousFeatured: () => _step(-1),
+            nextFeatured: () => _step(1),
+            openAuthor: author != null && author.isValid
+                ? () => screen.onOpenUser(author)
+                : null,
+            openComments: () => _toggle(_Info.comments),
+            openDetails: () => _toggle(_Info.description),
+            child: builder,
+          )
+        : builder;
     return RecommendationPlaybackScope(
-      value: seed ? widget.seedAttribution : item.recommendationPlayback,
+      value: seed ? screen.seedAttribution : item.recommendationPlayback,
       child: ContentLinkScope(
         link: seed && seedPositionPending
-            ? widget.seedLink
+            ? screen.seedLink
             : const ContentLink(),
         child: FeaturedPagingScope(
           inlinePicture: _preparingSession == null ? null : inline,
@@ -681,18 +784,37 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
           showWorkspaceNavigation:
               feed.seed != null &&
               WindowSizePolicy.isMobile(Theme.of(context).platform),
-          onOpenDetails: widget.onOpenDetails == null
+          onOpenDetails: screen.onOpenDetails == null
               ? null
               : () => _openDetails(item.id, part.cid, seed: seed),
           child: PlaybackPageCommands(
+            castingEpisodes: _castingEpisodes.bind(
+              ref: ref,
+              seed: detail,
+              isOwnerCurrent: () =>
+                  mounted && feed.at(feed.selected)?.id == item.id,
+            ),
+            episodePicker:
+                screen.onOpenDetails == null ||
+                    !VideoCollectionPicker.available(detail)
+                ? null
+                : (close) => VideoCollectionPicker(
+                    video: detail,
+                    selected: part,
+                    onSelect: (id, target) {
+                      close();
+                      if (id != item.id ||
+                          target != null && target.cid != part.cid) {
+                        screen.onOpenDetails?.call(id, target?.cid, null);
+                      }
+                    },
+                  ),
             previousPart: () => _step(-1),
             nextPart: () => _step(1),
             toggleInfo: () => _toggle(_Info.description),
             toggleComments: () => _toggle(_Info.comments),
             hasNext: feed.hasMore || feed.selected + 1 < feed.end,
-            child: Builder(
-              builder: (context) => widget.playerBuilder(context, detail, part),
-            ),
+            child: player,
           ),
         ),
       ),
@@ -715,39 +837,121 @@ class _FeaturedVideoScreenState extends ConsumerState<FeaturedVideoScreen>
   void _toggleVideoOverlays() =>
       setState(() => _showVideoOverlays = !_showVideoOverlays);
 
-  Widget _infoPanel(VideoDetail detail) => Material(
+  Widget _infoPanel(
+    _Info kind,
+    VideoSummary current,
+    AsyncValue<VideoDetail>? result,
+  ) => Material(
     color: Theme.of(context).colorScheme.surface,
     elevation: 8,
     child: Column(
       children: [
         ListTile(
-          title: Text(panel == _Info.comments ? '评论' : '视频信息'),
-          trailing: CloseButton(onPressed: () => setState(() => panel = null)),
-        ),
-        Expanded(
-          child: panel == _Info.comments
-              ? VideoCommentsPanel(
-                  key: ValueKey(detail.summary.id),
-                  detail: detail,
-                  onLogin: widget.onLogin,
-                  onOpenUser: widget.onOpenUser,
+          title: Text(kind == _Info.comments ? '评论' : '视频信息'),
+          trailing: _television
+              ? TextButton.icon(
+                  autofocus: true,
+                  onPressed: () => setState(() => panel = null),
+                  icon: const Icon(Icons.arrow_back),
+                  label: const Text('返回画面'),
                 )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
-                    Text(
-                      detail.summary.title,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    Text(detail.summary.author),
-                    const SizedBox(height: 12),
-                    SelectableText(detail.description),
-                  ],
-                ),
+              : CloseButton(onPressed: () => setState(() => panel = null)),
         ),
+        if (_television &&
+            screen.onOpenDetails != null &&
+            kind == _Info.description)
+          TextButton(
+            onPressed: () {
+              final seed =
+                  refreshRevision == 0 &&
+                  feed.selected == 0 &&
+                  feed.seed != null;
+              final part = _partFor(current, result?.value, seed: seed);
+              if (part != null) _openDetails(current.id, part.cid, seed: seed);
+            },
+            child: const Text('打开完整视频'),
+          ),
+        if (widget.wide) const Divider(height: 1),
+        Expanded(child: _infoContent(kind, current, result)),
       ],
     ),
   );
+
+  Widget _infoContent(
+    _Info kind,
+    VideoSummary current,
+    AsyncValue<VideoDetail>? result,
+  ) {
+    final detail = result?.value;
+    if (detail == null) {
+      return result?.hasError == true
+          ? StateView.error(
+              message: '视频详情加载失败',
+              onAction: () => ref.invalidate(videoDetailProvider(current.id)),
+            )
+          : const StateView.loading();
+    }
+    return switch (kind) {
+      _Info.comments => VideoCommentsPanel(
+        key: ValueKey(detail.summary.id),
+        detail: detail,
+        onLogin: screen.onLogin,
+        onOpenUser: screen.onOpenUser,
+      ),
+      _Info.description => ListView(
+        key: ValueKey(detail.summary.id),
+        padding: const EdgeInsets.only(bottom: 16),
+        children: [
+          _FeaturedIntroduction(
+            video: detail,
+            sidebar: widget.wide,
+            onLogin: screen.onLogin,
+            onOpenUser: screen.onOpenUser,
+            onSearchTag: screen.onSearchTag,
+          ),
+        ],
+      ),
+    };
+  }
+}
+
+class _FeaturedIntroduction extends ConsumerStatefulWidget {
+  const _FeaturedIntroduction({
+    required this.video,
+    required this.sidebar,
+    required this.onLogin,
+    required this.onOpenUser,
+    required this.onSearchTag,
+  });
+
+  final VideoDetail video;
+  final bool sidebar;
+  final VoidCallback onLogin;
+  final ValueChanged<UserId> onOpenUser;
+  final ValueChanged<String>? onSearchTag;
+
+  @override
+  ConsumerState<_FeaturedIntroduction> createState() =>
+      _FeaturedIntroductionState();
+}
+
+class _FeaturedIntroductionState extends ConsumerState<_FeaturedIntroduction> {
+  bool _expanded = true;
+
+  @override
+  Widget build(BuildContext context) {
+    // Keep the same tag request when the description is collapsed and reopened.
+    ref.listen(videoTagsProvider(widget.video.summary.id), (_, _) {});
+    return VideoIntroduction(
+      video: widget.video,
+      sidebar: widget.sidebar,
+      expanded: _expanded,
+      onToggle: () => setState(() => _expanded = !_expanded),
+      onLogin: widget.onLogin,
+      onOpenUser: widget.onOpenUser,
+      onSearchTag: widget.onSearchTag,
+    );
+  }
 }
 
 final class _FeaturedSlot extends StatefulWidget {
@@ -776,6 +980,25 @@ final class _FeaturedSlotState extends State<_FeaturedSlot> {
       context,
       layers: [widget.picture(_inline), ?widget.foreground?.call(_inline)],
     ),
+  );
+}
+
+class _FeaturedScrollBehavior extends MaterialScrollBehavior {
+  const _FeaturedScrollBehavior(this.onWheel);
+
+  final void Function(PointerSignalEvent) onWheel;
+
+  @override
+  Widget buildOverscrollIndicator(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) => ScrollableWheelListener(
+    // Driven page animations temporarily ignore pointer hits on the cards.
+    onEvent: (event) {
+      if (event is PointerSignalEvent) onWheel(event);
+    },
+    child: super.buildOverscrollIndicator(context, child, details),
   );
 }
 
